@@ -15,7 +15,9 @@ mod audio;
 mod backend;
 mod bidi;
 mod cache;
+mod connect;
 mod deeplink;
+mod destination;
 mod discord;
 mod discord_artwork;
 mod discord_link;
@@ -49,6 +51,7 @@ mod stream;
 mod theme;
 mod transfer;
 mod translate;
+mod transition;
 mod tray;
 mod turnstile;
 mod ui;
@@ -68,7 +71,11 @@ use crossbeam_channel::unbounded;
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
 pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    update::wait_for_restart_parent();
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--reset-install-profile")) {
         std::process::exit(match vault::reset_install_profile() {
@@ -189,6 +196,10 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }
     let renderer = renderer::init(&data_dir());
+    // The pill's window is see-through around its shape, which only OpenGL's can be.
+    if ui::init_pill(&data_dir(), renderer) {
+        viewport = viewport.with_transparent(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         renderer: match renderer {
@@ -267,9 +278,9 @@ fn main() -> eframe::Result {
             // Dev hook: YTM_MUTE starts silent and never persists the volume.
             let volume = if std::env::var_os("YTM_MUTE").is_some() { 0.0 } else { volume };
 
-            let device = cc.storage.and_then(|s| s.get_string("output_device")).filter(|d| !d.is_empty());
-            // Before the audio engine, which looks for a picked AirPlay speaker if it may.
-            airplay::set_allowed(cc.storage.and_then(|s| s.get_string("local_network")).is_some_and(|v| v == "1"));
+            let device = destination::Destination::parse(&cc.storage.and_then(|s| s.get_string("output_device")).unwrap_or_default());
+            // Before the audio engine, which looks for picked network speakers if it may.
+            destination::set_allowed(cc.storage.and_then(|s| s.get_string("local_network")).is_some_and(|v| v == "1"));
 
             let (audio_tx, audio_rx) = unbounded();
             let audio = audio::spawn(volume, log_volume, device, audio_tx, wake);
@@ -306,6 +317,8 @@ fn main() -> eframe::Result {
             {
                 ui::set_titlebar_view(h.ns_view.as_ptr());
             }
+            #[cfg(target_os = "macos")]
+            ui::init_macos_menu(wake);
             let media = media::Media::new(hwnd(cc), media_tx, media::Direct::new(audio.clone()), wake);
 
             if let Some(rs) = &cc.wgpu_render_state {
@@ -320,6 +333,10 @@ fn main() -> eframe::Result {
                 (_, Some(rs)) if shader => Some(shader::Background::new_wgpu(rs)),
                 _ => None,
             };
+            // The glass surfaces' blur backend, matched to the renderer this run draws
+            // with; a context that won't support it leaves the surfaces frosted without
+            // blur (ui/glass.rs).
+            let glass = ui::glass::Glass::install(&ctx, cc.gl.as_deref(), cc.wgpu_render_state.as_ref());
 
             Ok(Box::new(ui::App::new(
                 backend,
@@ -327,6 +344,7 @@ fn main() -> eframe::Result {
                 ui::Channels { resp_rx, audio_rx, media_rx },
                 media,
                 bg,
+                glass,
                 // `--no-tray`: a session with "Close to tray" off, so × quits for real
                 // (for when the tray icon can't be trusted).
                 std::env::args_os().skip(1).any(|a| a == deeplink::NO_TRAY_FLAG),
@@ -355,14 +373,19 @@ fn main() -> eframe::Result {
                 log::warn!("renderer: OpenGL failed to start ({error}); trying {}", renderer::api_name());
                 // Pass on this launch's arguments, such as a jam link waiting to be joined.
                 let args = renderer::retry_args(std::env::args_os().skip(1));
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Ok(exe) = std::env::current_exe()
-                    && update::start_after_exit_with_args(&exe, &args)
-                {
-                    return Ok(());
+                match update::relaunch(&args) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => log::error!("renderer: could not launch the fallback: {e:#}"),
                 }
             }
             _ => {}
+        }
+    }
+    if run.is_ok() && RESTART.load(std::sync::atomic::Ordering::Relaxed) {
+        log::info!("restarting");
+        if let Err(e) = update::relaunch(&[]) {
+            log::error!("could not restart BitChord: {e:#}");
+            return Err(eframe::Error::AppCreation(e.into()));
         }
     }
     run

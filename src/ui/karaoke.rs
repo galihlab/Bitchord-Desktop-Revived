@@ -134,6 +134,8 @@ struct Cfg {
     weight: Weight,
     size: f32,
     active: Color32,
+    /// A fixed ink for a compact view, over the theme's sung (and unsung) colours.
+    ink: Option<Color32>,
     /// Alpha of dim text on the line being sung.
     inactive_alpha: f32,
     glow: Color32,
@@ -144,6 +146,11 @@ struct Cfg {
     target_ratio: f32,
     centered: bool,
     fill: Fill,
+    /// Only the row being sung can light, filling word by word (the mini player).
+    active_row: bool,
+    /// The mini player's look: neighbor lines are dimmed and softly blurred, still
+    /// readable (`soften_neighbors`).
+    soft: bool,
     wave_crest: f32,
     wave_settle: f32,
     emphasis: f32,
@@ -167,20 +174,34 @@ struct Cfg {
     long_glow_alpha: f32,
     /// The listener's intensive glow, 0 when off (the looks' own glow as-is).
     glow_boost: f32,
+    /// Subtle drop shadow behind glyphs so floating transparent lyrics stay readable
+    /// over bright desktop windows.
+    shadow: bool,
     css: Option<ThemeCss>,
 }
 
 /// `GLOW_INVISIBLE_ALPHA`: a glow colour this faint renders nothing and is skipped.
 const GLOW_INVISIBLE: f32 = 0.5 / 255.0;
 
+/// The mini player's neighbors: [opacity, blur px] by distance from the line being
+/// sung — light enough that words are still there to read.
+const SOFT_NEIGHBOURS: [[f32; 2]; 4] = [[0.86, 1.1], [0.6, 2.0], [0.38, 3.0], [0.22, 4.0]];
+
 impl Cfg {
-    /// `width`: the lyrics panel; `viewport`: the window (the theme's media queries).
     /// The most a line is scaled up: while sung, or under a theme's hover scale.
     fn max_scale(&self) -> f32 {
         self.active_scale.max(self.css.as_ref().and_then(|c| c.hover_scale).unwrap_or(1.0)).max(1.0)
     }
 
-    fn new(s: &LyricStyle, accent: Color32, width: f32, viewport: f32, centered: bool, scale: f32, glow_boost: f32) -> Self {
+    /// The mini player's neighbors: readable, but softly out of focus. The active line
+    /// is untouched, and the theme's own (often heavier) dimming is replaced here only.
+    fn soften_neighbors(&mut self) {
+        self.soft = true;
+        // The mini player's one-line window keeps the line being sung in the middle.
+        self.target_ratio = 0.5;
+    }
+
+    fn new(s: &LyricStyle, accent: Color32, width: f32, viewport: f32, centered: bool, own: Own, glow_boost: f32) -> Self {
         let css = s.css.clone();
         // Font size and rem: a theme's own `--blyrics-font-size` steps in YouTube Music's
         // 10 px rem; otherwise 48 pt scaled by the preset with the extension's proportions.
@@ -200,11 +221,17 @@ impl Cfg {
             rem *= cap / size;
             size = cap;
         }
+        // A compact view pins its own size, keeping the theme's proportions in rem.
+        if let Some(fixed) = own.size {
+            let fixed = fixed.round().max(1.0);
+            rem *= fixed / size.max(0.001);
+            size = fixed;
+        }
         // The listener's text size goes on top, everything in rem along with it
         // (romanization, translation, spacing), so the theme keeps its proportions.
         // Whole points: every new size fills the font atlas again (it never shrinks),
         // and resizing the window would otherwise make one per pixel of width.
-        let rounded = (size * scale).round().max(1.0);
+        let rounded = (size * own.scale).round().max(1.0);
         rem *= rounded / size;
         size = rounded;
         let glow = s.glow.clamp(0.0, 1.0);
@@ -214,6 +241,7 @@ impl Cfg {
             Some(_) => Weight::Regular,
             None => s.weight,
         };
+        let weight = own.weight.unwrap_or(weight);
         let wave = css.as_ref().and_then(|c| c.letter_wave).unwrap_or([0.05, 0.02, 0.9, 1.11]);
         // The app's own look: a letter rises by the preset's lift and stays there, so
         // the words already sung sit above the line being sung.
@@ -238,16 +266,19 @@ impl Cfg {
             font: theme::effective_font(&s.font),
             weight,
             size,
-            active: crate::preset::paint(&s.sung_color, accent),
+            active: own.ink.unwrap_or_else(|| crate::preset::paint(&s.sung_color, accent)),
+            ink: own.ink,
             inactive_alpha: s.active_alpha,
-            glow: crate::preset::paint(&s.glow_color, accent),
+            glow: own.ink.unwrap_or_else(|| crate::preset::paint(&s.glow_color, accent)),
             glow_rem: if css.is_some() { 0.8 * (1.0 + k) } else { 0.8 * (1.0 + glow + 1.6 * k) },
             scale: 0.95,
             active_scale: s.active_scale.max(1.0),
-            padding: rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0),
-            target_ratio: s.anchor.clamp(0.1, 0.7),
+            padding: own.padding.unwrap_or(rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0)),
+            target_ratio: own.anchor.unwrap_or(s.anchor).clamp(0.1, 0.7),
             centered,
             fill: s.fill,
+            active_row: own.active_row,
+            soft: false,
             wave_crest: crest,
             wave_settle: settle,
             emphasis: wave[3],
@@ -266,6 +297,7 @@ impl Cfg {
             glow_alpha,
             long_glow_alpha,
             glow_boost: k,
+            shadow: own.shadow,
             css,
         }
     }
@@ -356,6 +388,8 @@ struct Block {
     credits: Option<(String, FontId)>,
     /// Unison's credit, under the songwriters: its terms ask every app for it.
     unison: Option<UnisonCredit>,
+    /// Generation of `View::atlas_gen` this block's cached word galleys belong to.
+    atlas_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -642,6 +676,7 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         decos: vec![],
         credits: None,
         unison: None,
+        atlas_gen: 0,
     };
     if l.instrumental {
         block.height = cfg.padding * 2.0 + line_h;
@@ -816,6 +851,9 @@ pub struct View {
     states: Vec<LineState>,
     scroll_top: f32,
     scroll_set: bool,
+    /// The mini player's height last frame: its chrome slides, so the view's height
+    /// changes under the line being sung and the scroll follows it by half of each change.
+    soft_h: f32,
     scrolls: Vec<ScrollAnim>,
     shifts: Vec<Vec<Shift>>,
     last_scroll: Vec<usize>,
@@ -841,6 +879,11 @@ pub struct View {
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
     shown_pass: u64,
+    /// Sentinel galley in `epaint`'s galley cache: when `epaint` clears its glyph atlas
+    /// (e.g. >80% full, font change, or eviction while hidden), the cache returns a new
+    /// `Arc` and we bump `atlas_gen` so visible blocks refresh their word galleys lazily.
+    atlas_probe: Option<Arc<Galley>>,
+    atlas_gen: u64,
 }
 
 /// Everything `Cfg::new` reads besides the listener's font, which is kept beside it.
@@ -851,7 +894,16 @@ struct CfgKey {
     accent: Color32,
     /// Panel width, window width, text scale, glow boost.
     sizes: [u32; 4],
+    /// Typography and layout overrides, when the view sets them.
+    fixed_size: Option<u32>,
+    weight: Option<Weight>,
+    anchor: Option<u32>,
+    line_padding: Option<u32>,
+    ink: Option<Color32>,
+    active_row: bool,
+    shadow: bool,
     centered: bool,
+    soft: bool,
 }
 
 pub struct Frame<'a> {
@@ -869,13 +921,44 @@ pub struct Frame<'a> {
     pub style: &'a LyricStyle,
     pub accent: Color32,
     pub centered: bool,
-    /// The listener's lyrics text size, a multiple of the theme's.
-    pub scale: f32,
+    /// The view's own settings over the theme's (the mini player's compact view).
+    pub own: Own,
     /// The listener's intensive glow strength, 0 when the toggle is off.
     pub glow_boost: f32,
     /// The light renderer (Settings › Appearance): Sonora's lyrics — whole words, a
     /// clipped sweep and one eased scroll, nothing per glyph.
     pub light: bool,
+    /// The mini player's look: neighbor lines are dimmed and softly blurred, still readable.
+    pub soft: bool,
+}
+
+/// A view's own settings over the theme's, for a compact one (the mini player's lyrics).
+#[derive(Clone, Copy)]
+pub struct Own {
+    /// The listener's lyrics text size, a multiple of the theme's.
+    pub scale: f32,
+    pub weight: Option<Weight>,
+    /// A fixed text size in points in place of the theme's, for a compact view.
+    pub size: Option<f32>,
+    /// A fixed anchor for the line being sung (0.5: the middle), in place of the theme's.
+    pub anchor: Option<f32>,
+    /// A fixed line padding in points in place of the theme's (0: lines packed close).
+    pub padding: Option<f32>,
+    /// A fixed ink for a compact view, over the theme's sung and unsung colours.
+    pub ink: Option<Color32>,
+    /// Keep the row containing the latest sung word at the anchor, scrolling the line
+    /// through a one-line window as it is sung (the mini player's compact karaoke).
+    pub follow: bool,
+    /// Light only the row being sung, with its words filling as they are sung.
+    pub active_row: bool,
+    /// Paint a soft dark shadow behind the glyphs for legibility on a transparent window.
+    pub shadow: bool,
+}
+
+impl Default for Own {
+    fn default() -> Self {
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false }
+    }
 }
 
 pub struct Out {
@@ -884,6 +967,8 @@ pub struct Out {
     pub animating: bool,
     /// The reader scrolled away; a "resume" control can bring the view back.
     pub user_scrolling: bool,
+    /// The line being sung's block height, for a one-line mini viewport.
+    pub active_h: f32,
 }
 
 impl View {
@@ -896,6 +981,7 @@ impl View {
     pub fn release_hidden(&mut self, pass: u64) {
         if self.shown_pass != 0 && self.shown_pass + 1 < pass {
             self.glow = Glow::default();
+            self.atlas_probe = None;
             self.shown_pass = 0;
         }
     }
@@ -923,21 +1009,40 @@ impl View {
         let cfg_key = CfgKey {
             style: std::ptr::from_ref(f.style) as usize,
             accent: f.accent,
-            sizes: [rect.width().to_bits(), viewport.to_bits(), f.scale.to_bits(), f.glow_boost.to_bits()],
+            sizes: [rect.width().to_bits(), viewport.to_bits(), f.own.scale.to_bits(), f.glow_boost.to_bits()],
+            fixed_size: f.own.size.map(f32::to_bits),
+            weight: f.own.weight,
+            anchor: f.own.anchor.map(f32::to_bits),
+            line_padding: f.own.padding.map(f32::to_bits),
+            ink: f.own.ink,
+            active_row: f.own.active_row,
+            shadow: f.own.shadow,
             centered: f.centered,
+            soft: f.soft,
         };
         let cfg = match &self.cfg {
             Some((key, font, cfg)) if *key == cfg_key && theme::font_choice_is(font) => cfg.clone(),
             _ => {
-                let cfg = std::sync::Arc::new(Cfg::new(f.style, f.accent, rect.width(), viewport, f.centered, f.scale, f.glow_boost));
+                let mut soft = Cfg::new(f.style, f.accent, rect.width(), viewport, f.centered, f.own, f.glow_boost);
+                if f.soft {
+                    soft.soften_neighbors();
+                }
+                let cfg = std::sync::Arc::new(soft);
                 self.cfg = Some((cfg_key, theme::font_choice(), cfg.clone()));
                 cfg
             }
         };
+        let probe = ctx.fonts_mut(|fv| fv.layout_no_wrap("a".to_owned(), FontId::proportional(10.0), Color32::WHITE));
+        if self.atlas_probe.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &probe)) {
+            self.atlas_gen = self.atlas_gen.wrapping_add(1);
+            self.glow = Glow::default();
+        }
         let layout_key = hash((f.key, rect.width().round() as i32, cfg.size.to_bits(), cfg.padding.to_bits(), cfg.max_scale().to_bits(), cfg.centered, &cfg.font, cfg.weight as u8, ui.ctx().pixels_per_point().to_bits()));
         if self.layout.as_ref().is_none_or(|l| l.key != layout_key) {
             self.relayout(ui, &cfg, &f, layout_key, rect);
         }
+        self.atlas_probe = Some(probe);
+        let atlas_gen = self.atlas_gen;
         let layout = self.layout.as_ref().unwrap();
         let richsync = layout.richsync;
         // Lines that aren't credits.
@@ -952,6 +1057,7 @@ impl View {
         // ---- selection and exits (tickView's per-line loop)
         let early = if f.playing { 2.0 } else { 0.0 };
         let mut animating = false;
+        let mut active_h = 0.0;
         for i in 0..lines_n {
             let b = &layout.blocks[i];
             let next = layout.blocks.get(i + 1).filter(|n| n.line.is_some()).map_or(f64::INFINITY, |n| n.start);
@@ -973,11 +1079,28 @@ impl View {
                 st.exit = None;
             }
             animating |= st.exit.is_some();
+            if st.selected && t >= b.start {
+                active_h = b.height;
+            }
         }
 
         // ---- scrolling
         let view_h = rect.height();
-        let scroll_time = t + SCROLL_OFFSET;
+        if f.soft {
+            // The line being sung stays at the centre of the view: a height change moves
+            // that centre by half of it, so the scroll moves by the same half.
+            if self.scroll_set && self.soft_h > 0.0 {
+                let d = view_h - self.soft_h;
+                if d.abs() > 0.01 {
+                    self.scroll_top -= d * 0.5;
+                }
+            }
+            self.soft_h = view_h;
+        } else {
+            self.soft_h = 0.0;
+        }
+        let compact = f.soft || f.own.follow;
+        let scroll_time = if compact { t } else { t + SCROLL_OFFSET };
         let user = f.now < self.user_until;
         let mut active: Vec<usize> = Vec::new();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
@@ -1001,30 +1124,81 @@ impl View {
             self.credits_focused = credits_focused;
             new_lyric = true;
         }
-        // A line taller than the view would run off the bottom while it's sung: how far
-        // down it the singing is (the latest word's row, or for a line-synced line, as far
-        // as its time has gone), so the view pages down with it.
+        // How far down its line the singing is: the latest sung word's row, or for a
+        // line-synced line, as far as its time has gone.
         let line_h = cfg.size * 1.333;
-        let sung_y = |i: usize| -> Option<f32> {
+        let row_y = |i: usize| -> Option<f32> {
             let b = &layout.blocks[i];
-            if b.height <= view_h || scroll_time < b.start {
+            if scroll_time < b.start {
                 return None;
             }
-            let mut timed = b.words.iter().filter(|w| !w.line_synced && !w.bg).peekable();
-            Some(if timed.peek().is_none() {
-                b.height * ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32
-            } else {
-                timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max)
+            let timed = timed_words(&b.words);
+            Some(match timed.clone().next() {
+                None => {
+                    // The block also includes padding and decorations. Stop at the last
+                    // foreground row's origin, before row_top adds half a row.
+                    let last_row = b.words.iter().filter(|w| !w.bg)
+                        .map(|w| w.pos.y + (w.h - line_h) * 0.5)
+                        .max_by(f32::total_cmp)
+                        .unwrap_or(cfg.padding);
+                    let progress = ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32;
+                    (b.height * progress).min(last_row)
+                }
+                Some(first) if compact => timed_row(&b.words, scroll_time).unwrap_or(first.pos.y),
+                Some(_) => timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max),
             })
         };
-        let page = active.last().and_then(|&i| sung_y(i).map(|y| (i, (y / line_h) as i32)));
+        // A line taller than the view would run off the bottom while it's sung: the view
+        // pages down with the singing.
+        let sung_y = |i: usize| -> Option<f32> {
+            let b = &layout.blocks[i];
+            if b.height <= view_h { None } else { row_y(i) }
+        };
+        // A one-line window follows the sung row so the active part stays in the middle;
+        // the bigger views keep the whole line centred.
+        let compact_line = active.iter().copied().rev().find(|&i| layout.blocks[i].start <= t);
+        let follow_line = if f.own.follow { compact_line } else { None };
+        let card_line = if f.soft && !credits_focused { compact_line } else { None };
+        let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
+        let row_top = |i, y, offset| pos(i) + y + line_h * 0.5 - offset;
+        let row_page = |i: usize, y: f32| {
+            let row = if compact && let Some(first) = timed_words(&layout.blocks[i].words).next() {
+                ((y - first.pos.y) / line_h).round()
+            } else {
+                y / line_h
+            };
+            (i, row as i32)
+        };
+        let page = if let Some(i) = follow_line {
+            row_y(i).map(|y| row_page(i, y))
+        } else if let Some(i) = card_line {
+            // A fitting block is a single page. Track it too so a line seen during
+            // the lead-in is still centered when its singing actually starts.
+            Some(sung_y(i).map_or((i, -1), |y| row_page(i, y)))
+        } else {
+            active.last().and_then(|&i| sung_y(i).map(|y| row_page(i, y)))
+        };
         if page != self.page {
             self.page = page;
-            new_lyric |= page.is_some();
+            new_lyric |= page.is_some() || f.soft;
         }
-        let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let max_scroll = (layout.content_h - view_h).max(0.0);
-        if !user && (new_lyric || !self.scroll_set) && lines_n > 0 {
+        // The mini player gives the renderer just the line being sung: put it exactly in
+        // the middle, whatever anchor the theme uses for its multi-line view.
+        let single = f.soft && lines_n == 1 && !credits_focused;
+        if single {
+            let b = &layout.blocks[0];
+            let centre = layout.pad_top + b.top + b.height / 2.0;
+            self.scroll_top = match (f.own.follow, row_y(0)) {
+                (_, Some(y)) if f.own.follow || b.height > view_h => row_top(0, y, view_h / 2.0),
+                _ => centre - view_h / 2.0,
+            };
+            self.scroll_set = true;
+            self.scrolls.clear();
+            self.coast = 0.0;
+            self.user_until = 0.0;
+            self.last_scroll = active.clone();
+        } else if !user && (new_lyric || !self.scroll_set) && lines_n > 0 {
             if active.is_empty() {
                 active.push(0);
             }
@@ -1054,7 +1228,21 @@ impl View {
             if credits_focused && let (Some(c), Some(ls)) = (credits, last_sung) {
                 top = (pos(c) + h(c) / 2.0 - offset).min(pos(ls));
             }
-            let top = top.clamp(0.0, max_scroll);
+            let top = if let Some(i) = follow_line {
+                // A one-line window: keep the row being sung in the middle as the line rolls on.
+                row_y(i).map_or(centre - offset, |y| row_top(i, y, offset))
+            } else if f.soft && credits_focused && let Some(c) = credits {
+                // The mini player opens its band to the credits once the song is sung: centre them.
+                pos(c) + h(c) / 2.0 - offset
+            } else if let Some(i) = card_line.filter(|&i| h(i) > view_h) {
+                row_top(i, row_y(i).unwrap_or(0.0), offset)
+            } else if f.soft || f.own.anchor.is_some() {
+                // The mini player: centre the line being sung even when it is the first or
+                // last one, where the normal view stops at the lyrics' edge.
+                centre - offset
+            } else {
+                top.clamp(0.0, max_scroll)
+            };
             if !self.scroll_set {
                 self.scroll_top = top;
                 self.scroll_set = true;
@@ -1071,19 +1259,19 @@ impl View {
 
         // Reader scrolling.
         let hovered = ui.rect_contains_pointer(rect);
-        let mut wheel = if hovered { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let mut wheel = if hovered && !single { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         // A finger drags them too, as egui's scroll areas let it, and a flick coasts on.
         // Under the lines, which take only taps: a tap still jumps to its line.
         // egui finds the press target in the previous pass, before the first touch.
         let drag = ui.interact(rect, ui.scope_id().with("lyr-drag"), egui::Sense::DRAG);
-        if drag.dragged() && ui.input(|i| i.any_touches()) {
+        if !single && drag.dragged() && ui.input(|i| i.any_touches()) {
             wheel += ui.input(|i| i.pointer.delta().y);
             self.coast = 0.0;
         }
-        if drag.drag_stopped() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::End, .. }))) {
+        if !single && drag.drag_stopped() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::End, .. }))) {
             self.coast = ui.input(|i| i.pointer.velocity().y).clamp(-6000.0, 6000.0);
         }
-        if self.coast != 0.0 {
+        if !single && self.coast != 0.0 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             wheel += self.coast * dt;
             // Slowing to a stop in about a second, like a scroll area's coast.
@@ -1114,25 +1302,26 @@ impl View {
         // The light renderer (Settings › Appearance › Lyrics renderer): Sonora's way,
         // for older computers — whole words, a clipped sweep, one eased scroll.
         if f.light {
-            let (seek, moving) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user);
+            let layout = self.layout.as_mut().unwrap();
+            let (seek, moving) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user, atlas_gen);
             animating |= moving || self.light_scroll.moving(f.now) || f.playing;
-            return Out { seek, animating, user_scrolling: user };
+            return Out { seek, animating, user_scrolling: user, active_h: 0.0 };
         }
 
         // ---- paint
         let painter = ui.painter_at(rect);
         let first_shape = ctx.graphics(|g| g.get(painter.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
+        let layout = self.layout.as_mut().unwrap();
         let origin_y = rect.top() - self.scroll_top + layout.pad_top;
         let x0 = rect.left() + cfg.pad.0;
         let line_w = rect.width() - cfg.pad.0 - cfg.pad.1;
-        let atlas = ctx.fonts(|fv| fv.font_image_size());
         let ppp = ctx.pixels_per_point();
         let mut seek = None;
         let first_active = active.first().copied().filter(|_| active_real);
         let mut glow_work: Vec<GlowJob> = Vec::new();
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
 
-        for (i, b) in layout.blocks.iter().enumerate() {
+        for (i, b) in layout.blocks.iter_mut().enumerate() {
             let mut dy = 0.0;
             for a in &self.scrolls {
                 let rel = i as isize - a.active as isize;
@@ -1150,26 +1339,45 @@ impl View {
             if top > rect.bottom() + 40.0 || top + b.height < rect.top() - 40.0 {
                 continue;
             }
+            refresh_block_galleys(&ctx, b, atlas_gen);
+            let atlas = ctx.fonts(|fv| fv.font_image_size());
             let block_rect = Rect::from_min_size(pos2(x0, top), vec2(line_w, b.height));
             let content = pos2(x0 + cfg.size * 0.25, top);
 
             if let Some((text, font)) = &b.credits {
                 let a = if credits_focused { 0.85 } else { 0.2 };
                 let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
+                // The mini player's own ink (black on a light one); white everywhere else.
+                let ink = cfg.ink.unwrap_or(Color32::WHITE);
                 let o = transform_origin(block_rect, b.align, content.x);
                 let xf = Xf { origin: o, scale: cfg.scale, content };
-                let color = theme::with_alpha(Color32::WHITE, a);
+                let color = theme::with_alpha(ink, a);
                 let wrap = line_w - cfg.size * 0.5;
                 let mut y = cfg.padding;
                 if !text.is_empty() {
-                    let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                    let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                     let h = g.size().y;
+                    // The lyric text's own triple shadow: on a transparent floating card
+                    // the credits stay readable over a bright desktop too.
+                    if cfg.shadow {
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                    }
                     paint_galley(&painter, &g, pos2(0.0, y), &xf, color, atlas);
                     y += h + credit_gap(text, font);
                 }
                 if let Some(c) = &b.unison {
                     let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                    unison_links(ui, f.key, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| paint_galley(&painter, g, at, &xf, col, atlas));
+                    let shadow = cfg.shadow;
+                    unison_links(ui, f.key, ink, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| {
+                        if shadow {
+                            paint_galley(&painter, g, at + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        }
+                        paint_galley(&painter, g, at, &xf, col, atlas);
+                    });
                 }
                 continue;
             }
@@ -1181,7 +1389,17 @@ impl View {
             // Whole-line opacity and blur. A theme that styles lines by state (its CSS
             // `.blyrics--active` rules) gets those values and their transitions; the
             // others get the preset's approximations.
-            let (dim, opacity, blur) = if let Some(css) = &cfg.css {
+            let (dim, opacity, blur) = if cfg.soft {
+                // The mini player's neighbors: readable, but softly out of focus. The
+                // active line is untouched.
+                let rel = active_line.map_or(1, |a| i as isize - a as isize);
+                if sung_now || rel == 0 {
+                    (cfg.inactive_alpha, 1.0, 0.0)
+                } else {
+                    let [op, bl] = SOFT_NEIGHBOURS[rel.unsigned_abs().min(SOFT_NEIGHBOURS.len() - 1)];
+                    (op, 1.0, bl)
+                }
+            } else if let Some(css) = &cfg.css {
                 let on = active.contains(&i) && active_real || st.selected;
                 let target = if hovered || on {
                     (1.0, 0.0)
@@ -1285,7 +1503,7 @@ impl View {
                     // the line's wrap and text size. The fade is applied when the image is
                     // drawn, never baked into it — Sonora's way — so a line dimming or
                     // sharpening keeps its picture instead of being blurred again per step.
-                    let line_key = (hash((f.key, ppp.to_bits())), i);
+                    let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                     // What goes in the image is only gathered when it has to be made.
                     let made = self.glow.cached_line(&ctx, line_key, r, scale).or_else(|| {
                         let deco_words: Vec<(&Word, f32)> = b
@@ -1310,14 +1528,24 @@ impl View {
                             .collect();
                         let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
                         // The romanization pill is part of the line, so it's blurred with it.
-                        let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                        // On a transparent floating lyrics card, leave the pill box out so no border shows.
+                        let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                            Vec::new()
+                        } else {
+                            b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                        };
                         self.glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, scale, atlas, ppp)
                     });
                     if let Some((tex, rr, uv)) = made {
                         // Rendered at the line's scale; snapped so it lands 1:1 on screen pixels.
                         let to = xf.rect(rr);
                         let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                        painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(Color32::WHITE, dim * opacity * (1.0 - sharp)));
+                        let placed = to.translate(snapped - to.min.to_vec2());
+                        let alpha = dim * opacity * (1.0 - sharp);
+                        if cfg.shadow {
+                            painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, alpha * 0.65));
+                        }
+                        painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), alpha));
                     }
                     animating |= st.exit.is_some();
                 }
@@ -1328,7 +1556,7 @@ impl View {
                     for (k, d) in b.decos.iter().enumerate() {
                         let dxf = xf;
                         let a = opacity;
-                        if d.pill {
+                        if d.pill && !cfg.shadow {
                             let r = dxf.rect(d.rect);
                             let radius = (cfg.rem() * scale).min(255.0) as u8;
                             painter.rect(r, radius, theme::with_alpha(Color32::WHITE, 0.05 * a * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * a * fade)), egui::StrokeKind::Inside);
@@ -1341,7 +1569,13 @@ impl View {
                                 let wrap = d.rect.width() + 1.0;
                                 let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
                                 let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                                paint_galley(&painter, &g, d.rect.min + pad, &dxf, theme::with_alpha(Color32::WHITE, text_alpha * a), atlas);
+                                let pos = d.rect.min + pad;
+                                if cfg.shadow {
+                                    paint_galley(&painter, &g, pos + vec2(0.0, 1.4), &dxf, theme::with_alpha(Color32::BLACK, 0.65 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(-0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                }
+                                paint_galley(&painter, &g, pos, &dxf, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha * a), atlas);
                             }
                         }
                     }
@@ -1362,15 +1596,21 @@ impl View {
         }
         // Glows (drop-shadows of the lit text) were queued while painting; draw them under
         // the lit text they belong to by inserting at the recorded positions.
+        let atlas = ctx.fonts(|fv| fv.font_image_size());
         self.glow.finish(&ctx, &painter, glow_work, atlas, ppp);
         fade_edges(&ctx, painter.layer_id(), first_shape, rect, cfg.size);
+        // Once the last line is sung, the credits block is what the one-line mini view
+        // should open to: otherwise the songwriters are clipped.
+        if credits_focused && let Some(c) = credits {
+            active_h = layout.blocks[c].height;
+        }
         // Everything that follows the song's time (the sweep, glows, letter waves, a line's
         // scale-in, the instrumental note) only moves while it plays; paused, the frame is
         // the same until a wall-clock transition (exits, scrolls, fades) or input.
         if f.playing {
             animating = true;
         }
-        Out { seek, animating, user_scrolling: user }
+        Out { seek, animating, user_scrolling: user, active_h }
     }
 
     fn relayout(&mut self, ui: &mut egui::Ui, cfg: &Cfg, f: &Frame, key: u64, rect: Rect) {
@@ -1419,11 +1659,14 @@ impl View {
                 decos: vec![],
                 credits: Some((text, font)),
                 unison: f.lyrics.unison.clone(),
+                atlas_gen: 0,
             });
         }
         let mut y = 0.0;
+        let atlas_gen = self.atlas_gen;
         for b in &mut blocks {
             b.top = y;
+            b.atlas_gen = atlas_gen;
             y += b.height;
         }
         let view_h = rect.height();
@@ -1451,7 +1694,7 @@ impl View {
             }
         } else {
             let glow = std::mem::take(&mut self.glow);
-            *self = Self { glow, ..Default::default() };
+            *self = Self { glow, atlas_gen, ..Default::default() };
             self.states = vec![LineState::default(); blocks.len()];
             self.shifts = vec![Vec::new(); blocks.len()];
         }
@@ -1516,11 +1759,11 @@ fn unison_credit(fonts: &mut FontsView<'_>, c: &UnisonCredit, font: &FontId, wra
 
 /// Unison's credit's parts, hovered and opened, in either renderer: `at` maps a part's
 /// place to where it paints, `rect_of` the same place to the rect it interacts as.
-fn unison_links(ui: &mut egui::Ui, key: u64, a: f32, parts: &[CreditPart], at: impl Fn(Pos2) -> Pos2, rect_of: impl Fn(Pos2, Vec2) -> Rect, paint: impl Fn(&std::sync::Arc<Galley>, Pos2, Color32)) {
-    let color = theme::with_alpha(Color32::WHITE, a);
+fn unison_links(ui: &mut egui::Ui, key: u64, ink: Color32, a: f32, parts: &[CreditPart], at: impl Fn(Pos2) -> Pos2, rect_of: impl Fn(Pos2, Vec2) -> Rect, paint: impl Fn(&std::sync::Arc<Galley>, Pos2, Color32)) {
+    let color = theme::with_alpha(ink, a);
     for (n, (g, p, url)) in parts.iter().enumerate() {
         let pos = at(*p);
-        let dim = theme::with_alpha(Color32::WHITE, a * UNISON_DIM);
+        let dim = theme::with_alpha(ink, a * UNISON_DIM);
         let r = rect_of(pos, g.size());
         let Some(url) = url.as_ref().filter(|_| r.is_positive()) else {
             paint(g, pos, dim);
@@ -1582,12 +1825,31 @@ fn light_sweep(painter: &egui::Painter, w: &Word, at: Pos2, look: &WordLook, col
 /// cached picture. Nothing is done per glyph: no letter waves, no wobble, no line
 /// swell, no word glows — a frame costs a fraction of the full renderer's, for much
 /// the same look. A theme's own line rules (its CSS) are the full renderer's to honour.
+fn refresh_block_galleys(ctx: &egui::Context, b: &mut Block, atlas_gen: u64) {
+    if b.atlas_gen == atlas_gen {
+        return;
+    }
+    ctx.fonts_mut(|fonts| {
+        for w in &mut b.words {
+            w.galley = layout_word(fonts, &w.text, &w.font);
+        }
+        for d in &mut b.decos {
+            if let DecoBody::Timed { words, .. } = &mut d.body {
+                for w in words {
+                    w.galley = layout_word(fonts, &w.text, &w.font);
+                }
+            }
+        }
+    });
+    b.atlas_gen = atlas_gen;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn light_paint(
     ui: &mut egui::Ui,
     f: &Frame,
     cfg: &Cfg,
-    layout: &Layout,
+    layout: &mut Layout,
     states: &[LineState],
     glow: &mut Glow,
     scroll: &Trans,
@@ -1595,6 +1857,7 @@ fn light_paint(
     active_line: Option<usize>,
     credits_focused: bool,
     user: bool,
+    atlas_gen: u64,
 ) -> (Option<f64>, bool) {
     let ctx = ui.ctx().clone();
     let rect = f.rect;
@@ -1604,34 +1867,36 @@ fn light_paint(
     let x0 = rect.left() + cfg.pad.0;
     let line_w = rect.width() - cfg.pad.0 - cfg.pad.1;
     let ppp = ctx.pixels_per_point();
-    let atlas = ctx.fonts(|fv| fv.font_image_size());
     let reveal = theme::anim_bool(&ctx, "lyr-reveal", user, 0.3);
     let mut seek = None;
     let mut animating = false;
 
-    for (i, b) in layout.blocks.iter().enumerate() {
+    for (i, b) in layout.blocks.iter_mut().enumerate() {
         let top = origin_y + b.top;
         if top > rect.bottom() + 40.0 || top + b.height < rect.top() - 40.0 {
             continue;
         }
+        refresh_block_galleys(&ctx, b, atlas_gen);
+        let atlas = ctx.fonts(|fv| fv.font_image_size());
         let block_rect = Rect::from_min_size(pos2(x0, top), vec2(line_w, b.height));
         let content = pos2(x0 + cfg.size * 0.25, top);
 
         if let Some((text, font)) = &b.credits {
             let a = if credits_focused { 0.85 } else { 0.2 };
             let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
-            let color = theme::with_alpha(Color32::WHITE, a);
+            let ink = cfg.ink.unwrap_or(Color32::WHITE);
+            let color = theme::with_alpha(ink, a);
             let wrap = line_w - cfg.size * 0.5;
             let mut y = content.y + cfg.padding;
             if !text.is_empty() {
-                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                 let h = g.size().y;
                 painter.galley_with_override_text_color(pos2(content.x, y), g, color);
                 y += h + credit_gap(text, font);
             }
             if let Some(c) = &b.unison {
                 let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                unison_links(ui, f.key, a, &parts, |p| pos2(content.x + p.x, y + p.y), Rect::from_min_size, |g, at, col| painter.galley_with_override_text_color(at, g.clone(), col));
+                unison_links(ui, f.key, ink, a, &parts, |p| pos2(content.x + p.x, y + p.y), Rect::from_min_size, |g, at, col| painter.galley_with_override_text_color(at, g.clone(), col));
             }
             continue;
         }
@@ -1671,7 +1936,7 @@ fn light_paint(
             let target = if cfg.blur > 0.0 && blur_on && !sung_now && rel != 0 { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
             let r = (target * 2.0).round() / 2.0;
             if r >= 0.75 {
-                let line_key = (hash((f.key, ppp.to_bits())), i);
+                let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                 let made = glow.cached_line(&ctx, line_key, r, 1.0).or_else(|| {
                     let deco_words: Vec<(&Word, f32)> = b.decos.iter().flat_map(|d| match &d.body {
                         DecoBody::Timed { words, .. } => words.iter().map(|w| (w, 1.0)).collect::<Vec<_>>(),
@@ -1686,14 +1951,22 @@ fn light_paint(
                         DecoBody::Timed { .. } => None,
                     }).collect();
                     let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
-                    let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                    let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                        Vec::new()
+                    } else {
+                        b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                    };
                     glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, 1.0, atlas, ppp)
                 });
                 if let Some((tex, rr, uv)) = made {
                     // Snapped so it lands 1:1 on screen pixels.
                     let to = rr.translate(content.to_vec2());
                     let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                    painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(Color32::WHITE, dim));
+                    let placed = to.translate(snapped - to.min.to_vec2());
+                    if cfg.shadow && dim > 0.004 {
+                        painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, dim * 0.65));
+                    }
+                    painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim));
                 }
             } else {
                 let text_lit = if let Some(e) = st.exit {
@@ -1710,11 +1983,25 @@ fn light_paint(
                 let word = |w: &Word| {
                     let at = content + w.pos.to_vec2();
                     let a = dim * if w.bg { 0.78 } else { 1.0 };
-                    if a > 0.004 {
-                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(Color32::WHITE, a));
-                    }
                     let look = word_look(w, &lit, cfg);
-                    if look.opacity > 0.0 && look.end > 0.0 {
+                    let lit_on = look.opacity > 0.0 && look.end > 0.0;
+                    if cfg.shadow {
+                        if a > 0.004 {
+                            painter.galley_with_override_text_color(at + vec2(0.0, 1.5), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.65 * a));
+                            painter.galley_with_override_text_color(at + vec2(-0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                            painter.galley_with_override_text_color(at + vec2(0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                        }
+                        if lit_on && look.opacity > a {
+                            let extra = look.opacity - a;
+                            light_sweep(&painter, w, at + vec2(0.0, 1.5), &look, theme::with_alpha(Color32::BLACK, 0.65 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(-0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                        }
+                    }
+                    if a > 0.004 {
+                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), a));
+                    }
+                    if lit_on {
                         light_sweep(&painter, w, at, &look, theme::with_alpha(cfg.active, look.opacity), rect);
                     }
                 };
@@ -1722,7 +2009,7 @@ fn light_paint(
                     word(w);
                 }
                 for d in &b.decos {
-                    if d.pill {
+                    if d.pill && !cfg.shadow {
                         let pr = Rect::from_min_size(content + d.rect.min.to_vec2(), d.rect.size());
                         let radius = cfg.rem().min(255.0) as u8;
                         painter.rect(pr, radius, theme::with_alpha(Color32::WHITE, 0.05 * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * fade)), egui::StrokeKind::Inside);
@@ -1736,7 +2023,13 @@ fn light_paint(
                         DecoBody::Text(text, font) => {
                             let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, d.rect.width() + 1.0));
                             let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                            painter.galley_with_override_text_color(content + (d.rect.min + pad).to_vec2(), g, theme::with_alpha(Color32::WHITE, text_alpha));
+                            let pos = content + (d.rect.min + pad).to_vec2();
+                            if cfg.shadow && text_alpha > 0.004 {
+                                painter.galley_with_override_text_color(pos + vec2(0.0, 1.4), g.clone(), theme::with_alpha(Color32::BLACK, 0.65 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(-0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                            }
+                            painter.galley_with_override_text_color(pos, g, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha));
                         }
                     }
                 }
@@ -2221,6 +2514,14 @@ fn lit_gradient(q: &Rect, letter: usize, letters: usize, word: Rect, look: &Word
     }
 }
 
+fn timed_words(words: &[Word]) -> impl Iterator<Item = &Word> + Clone {
+    words.iter().filter(|w| !w.line_synced && !w.bg)
+}
+
+fn timed_row(words: &[Word], t: f64) -> Option<f32> {
+    timed_words(words).filter(|w| w.start <= t).max_by(|a, b| a.start.total_cmp(&b.start)).map(|w| w.pos.y)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_words(
     painter: &egui::Painter,
@@ -2240,8 +2541,10 @@ fn paint_words(
     key: (u64, usize, u32),
 ) {
     let no_cut: [f32; 0] = [];
+    let shadow_slot = cfg.shadow.then(|| painter.add(Shape::Noop));
+    let mut shadow = cfg.shadow.then(|| Mesh::with_texture(TextureId::default()));
     let mut base = Mesh::with_texture(TextureId::default());
-    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>)> = Vec::with_capacity(words.len());
+    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>, f32)> = Vec::with_capacity(words.len());
     quads.clear();
     for w in words {
         let gr = &groups[w.group];
@@ -2259,23 +2562,85 @@ fn paint_words(
         let first = quads.len();
         word_glyphs(w, lit, cfg, wob, atlas, quads);
         let dim_c = if w.bg { dim * 0.78 } else { dim } * opacity;
-        for q in &quads[first..] {
-            push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(Color32::WHITE, dim_c), &|_| 1.0, &no_cut);
+        if dim_c > 0.004 {
+            for q in &quads[first..] {
+                push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
+            }
         }
-        per_word.push((first..quads.len(), wob));
+        per_word.push((first..quads.len(), wob, dim_c));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.
-    painter.add(Shape::mesh(base));
-    for (wi, (w, (range, wob))) in words.iter().zip(per_word).enumerate() {
+    if !base.vertices.is_empty() {
+        painter.add(Shape::mesh(base));
+    }
+    // In a compact one-line window only the row being sung may light. Its words still
+    // fill in turn through the normal sweep; the row it leaves fades out instead of
+    // cutting.
+    const ROW_FADE: f64 = 0.3;
+    let active_row = if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep {
+        timed_row(words, lit.t)
+    } else {
+        None
+    };
+    let previous_row = active_row.and_then(|row| {
+        timed_words(words).filter(|w| w.pos.y < row - 0.5).map(|w| w.pos.y).max_by(f32::total_cmp)
+    });
+    let next_start = active_row.and_then(|row| {
+        timed_words(words).filter(|w| (w.pos.y - row).abs() <= 0.5).map(|w| w.start).min_by(f64::total_cmp)
+    });
+    for (wi, (w, (range, wob, dim_c))) in words.iter().zip(per_word).enumerate() {
         let look = word_look(w, lit, cfg);
-        if look.opacity <= 0.0 || look.end <= 0.0 {
-            continue;
-        }
-        let word_box = {
+        // The mini player's background vocals stay on the dim layer for the line's whole
+        // life. Gating only the sung rows left them briefly lit while their line exited,
+        // which showed up as a flash as the row scrolled up.
+        let look = if cfg.active_row && w.bg {
+            WordLook { opacity: 0.0, ..look }
+        } else if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep && !w.line_synced {
+            match active_row {
+                Some(row) if (w.pos.y - row).abs() <= 0.5 => look,
+                Some(_) if previous_row.is_some_and(|row| (w.pos.y - row).abs() <= 0.5) => {
+                    // The row above was active until the next row's first word: fade it down.
+                    let p = next_start.map_or(1.0, |start| ((lit.t - start) / ROW_FADE).clamp(0.0, 1.0)) as f32;
+                    WordLook { opacity: look.opacity * (1.0 - p), ..look }
+                }
+                Some(_) => WordLook { opacity: 0.0, ..look },
+                None => look,
+            }
+        } else {
+            look
+        };
+        let lit_a = if look.opacity > 0.0 && look.end > 0.0 { look.opacity * opacity } else { 0.0 };
+        let word_box = if lit_a > 0.0 {
             let (cx, tx, sx) = wob.unwrap_or((0.0, 0.0, 1.0));
             let f = |x: f32| cx + (x - cx) * sx + tx;
-            xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h)))
+            Some(xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h))))
+        } else {
+            None
+        };
+        if let Some(sh) = &mut shadow {
+            let peak = dim_c.max(lit_a);
+            if peak > 0.004 {
+                for q in &quads[range.clone()] {
+                    let r = xf.rect(q.rect);
+                    if let Some(wb) = word_box.filter(|_| lit_a > dim_c) {
+                        let mask = lit_gradient(&r, q.letter, q.letters, wb, &look, w.letters, w.rtl);
+                        let cuts = mask.cuts();
+                        let vis = |x: f32| dim_c.max(lit_a * mask.at(x)) / peak;
+                        for (off, k) in [(vec2(0.0, 1.5), 0.65), (vec2(-0.9, 0.8), 0.30), (vec2(0.9, 0.8), 0.30)] {
+                            let shifted_cuts = cuts.map(|c| c + off.x);
+                            push_quad(sh, r.translate(off), q.uv, theme::with_alpha(Color32::BLACK, k * peak), &|x| vis(x - off.x), &shifted_cuts);
+                        }
+                    } else {
+                        push_quad(sh, r.translate(vec2(0.0, 1.5)), q.uv, theme::with_alpha(Color32::BLACK, 0.65 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(-0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                    }
+                }
+            }
+        }
+        let Some(word_box) = word_box else {
+            continue;
         };
         let mut m = Mesh::with_texture(TextureId::default());
         let color = theme::with_alpha(cfg.active, look.opacity * opacity);
@@ -2304,6 +2669,9 @@ fn paint_words(
         if !m.is_empty() {
             painter.add(Shape::mesh(m));
         }
+    }
+    if let (Some(slot), Some(sh)) = (shadow_slot, shadow) && !sh.is_empty() {
+        painter.set(slot, Shape::mesh(sh));
     }
 }
 
@@ -2889,6 +3257,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_lyrics_follow_wrapped_rows_when_their_words_start() {
+        let mut lines = vec![Line {
+            start: 1000,
+            dur: 12000,
+            text: "sunlight starlight moonlight twilight daylight".into(),
+            parts: ["sunlight ", "starlight ", "moonlight ", "twilight ", "daylight"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| Part { start: 1000 + 2000 * i as i32, dur: 2000, text: text.into(), bg: false })
+                .collect(),
+            ..Default::default()
+        }];
+        let style = LyricStyle::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(140.0, 52.0));
+        for (soft, follow, single) in [(false, true, true), (true, false, true), (true, false, false)] {
+            let ctx = shot_ctx();
+            if !single {
+                lines.push(Line { start: 15000, dur: 3000, text: "Next line".into(), ..Default::default() });
+            }
+            let lyrics = Lyrics { lines: lines.clone(), sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let mut view = View::default();
+            let draw = |view: &mut View, t: f64| {
+                let now = t + 100.0;
+                let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - RICHSYNC_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft };
+                    view.show(ui, f);
+                });
+                out.textures_delta.clear();
+            };
+            draw(&mut view, 1.2);
+            let layout = view.layout.as_ref().unwrap();
+            let block = &layout.blocks[0];
+            assert!(block.height > rect.height());
+            let pad_top = layout.pad_top;
+            let first = block.words.iter().find(|w| !w.bg).unwrap().pos.y;
+            let next = block.words.iter().find(|w| !w.bg && w.pos.y > first + 0.5).unwrap();
+            let (next_start, next_center) = (next.start, next.pos.y + next.h / 2.0);
+            let start = view.scroll_top;
+            draw(&mut view, next_start - SCROLL_OFFSET / 2.0);
+            assert_eq!(view.scroll_top, start, "the sung row must stay in place until the next word starts");
+            draw(&mut view, next_start + 0.01);
+            assert!(view.scroll_top > start, "the view must follow the next row");
+            assert!((0.0..=rect.height()).contains(&(pad_top + next_center - view.scroll_top)));
+        }
+    }
+
+    #[test]
+    fn compact_line_synced_lyrics_keep_the_last_wrapped_row_visible() {
+        let style = LyricStyle::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(140.0, 52.0));
+        for (soft, follow, single) in [(false, true, true), (true, false, true), (true, false, false)] {
+            let ctx = shot_ctx();
+            let mut lines = vec![Line {
+                start: 1000,
+                dur: 12000,
+                text: "sunlight starlight moonlight twilight daylight".into(),
+                ..Default::default()
+            }];
+            if !single {
+                lines.push(Line { start: 15000, dur: 3000, text: "Next line".into(), ..Default::default() });
+            }
+            let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let mut view = View::default();
+            for t in [1.2, 5.0, 9.0, 12.9] {
+                let now = t + 100.0;
+                let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - LINE_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft };
+                    view.show(ui, f);
+                });
+                out.textures_delta.clear();
+            }
+            let layout = view.layout.as_ref().unwrap();
+            let last_row = layout.blocks[0].words.iter().filter(|w| !w.bg)
+                .map(|w| w.pos.y + w.h / 2.0)
+                .max_by(f32::total_cmp)
+                .unwrap();
+            assert!(last_row > rect.height(), "fixture must wrap past the viewport");
+            let y = layout.pad_top + last_row - view.scroll_top;
+            assert!((y - rect.height() / 2.0).abs() < 1.0, "last row should stay centered (soft={soft}, single={single}, y={y})");
+        }
+    }
+
+    #[test]
     fn slots_are_rewritten_in_place() {
         let ctx = egui::Context::default();
         let img = |w: usize, h: usize| ColorImage::filled([w, h], Color32::WHITE);
@@ -2994,7 +3447,7 @@ mod tests {
             let mut seek = None;
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, scale: 1.0, glow_boost: 0.0, light: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false };
                 seek = view.show(ui, f).seek;
             });
             out.textures_delta.clear();
@@ -3282,7 +3735,7 @@ mod tests {
                 input.time = Some(now);
                 input
             }, |ui| {
-                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, scale: 1.0, glow_boost: 0.0, light: true };
+                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, own: Own::default(), glow_boost: 0.0, light: true, soft: false };
                 moving = view.show(ui, f).animating;
             });
             // The blurred pictures upload textures; a headless test has no renderer to
@@ -3313,6 +3766,61 @@ mod tests {
         assert!(view.glow.lines.len() <= 8, "{} cached line pictures for 3 lines", view.glow.lines.len());
         // Dropping the pictures frees their textures; one more pass collects those
         // frees into a delta this test can clear, or the manager panics on drop.
+        drop(view);
+        let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
+        full.textures_delta.clear();
+    }
+
+    #[test]
+    fn shadow_toggle_updates_cached_cfg_and_blurred_lines() {
+        let ctx = shot_ctx();
+        let lines = vec![
+            Line { start: 1000, dur: 2000, text: "line one".into(), ..Default::default() },
+            Line { start: 4000, dur: 2000, text: "line two".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        let mut style = crate::preset::LyricStyle::default();
+        style.blur = 2.0;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let mut view = View::default();
+
+        let run = |view: &mut View, shadow: bool, now: f64| {
+            let mut input = egui::RawInput::default();
+            input.time = Some(now);
+            let mut full = ctx.run_ui(input, |ui| {
+                let f = Frame {
+                    lyrics: &lyrics,
+                    key: 42,
+                    roman: vec![Some(Roman::Text("romaji one")), Some(Roman::Text("romaji two"))],
+                    trans: vec![None, None],
+                    t: 1.5,
+                    playing: true,
+                    now,
+                    rect,
+                    style: &style,
+                    accent: Color32::WHITE,
+                    centered: true,
+                    own: Own { shadow, ..Own::default() },
+                    glow_boost: 0.0,
+                    light: false,
+                    soft: true,
+                };
+                view.show(ui, f);
+            });
+            full.textures_delta.clear();
+        };
+
+        // Frame 1 lays out the song; frame 2 settles `self.cfg` as the opaque cache entry.
+        run(&mut view, false, 1.0);
+        run(&mut view, false, 1.05);
+        assert!(!view.cfg.as_ref().expect("cfg built").2.shadow);
+        let lines_opaque = view.glow.lines.len();
+        assert!(lines_opaque > 0);
+
+        run(&mut view, true, 1.1);
+        assert!(view.cfg.as_ref().expect("cfg updated").2.shadow);
+        assert!(view.glow.lines.len() > lines_opaque, "blurred line cache must separate shadow=false from shadow=true");
+
         drop(view);
         let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
         full.textures_delta.clear();

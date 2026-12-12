@@ -6,8 +6,10 @@ use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 
 // ------------------------------------------------------------------ colours
 
-/// Base surface under the animated background (seen while it fades in).
-const BG: Color32 = Color32::from_rgb(12, 10, 14);
+/// Base surface under the animated background (seen while it fades in). A plum-charcoal
+/// a step off pure black: the window never reads as an unlit slab before the first cover
+/// arrives, and its colour leans into the ambient washes the background builds from.
+const BG: Color32 = Color32::from_rgb(16, 13, 20);
 const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
 const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
 const TEXT_FAINT: Color32 = Color32::from_rgb(130, 124, 140);
@@ -93,11 +95,27 @@ pub fn surface_fill() -> Color32 {
 /// Theme preset multiplier for every glass surface (f32 bits; 1.0 by default).
 static GLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
+/// The preset's glass multiplier itself, for the parts of a glass surface that aren't a
+/// plain fill — the blur's depth and the bevel's light, which `glass` can't carry.
+pub fn glass_multiplier() -> f32 {
+    f32::from_bits(GLASS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// White at `a` opacity, for glassy surfaces over the background (black in light mode).
 pub fn glass(a: f32) -> Color32 {
     let k = f32::from_bits(GLASS.load(std::sync::atomic::Ordering::Relaxed));
     let a = ((a * k).min(1.0) * 255.0) as u8;
     if light() { Color32::from_black_alpha(a) } else { Color32::from_white_alpha(a) }
+}
+
+/// `c` lightened by `k` (negative darkens), keeping its alpha: the gradient stops a glass
+/// film is built from, where the film's own colour must move without losing its weight.
+pub fn lift(c: Color32, k: f32) -> Color32 {
+    // `r()`/`g()`/`b()` are premultiplied, and `from_rgba_unmultiplied` multiplies them
+    // by alpha again — scaling those would darken a translucent tint, not lift it.
+    let go = |v: u8| (v as f32 * (1.0 + k)).clamp(0.0, 255.0).round() as u8;
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(go(r), go(g), go(b), a)
 }
 
 /// A panel over the background (sidebar, player bar, queue): darker than the page at
@@ -1241,8 +1259,25 @@ pub fn apply_chrome(ctx: &egui::Context, p: &crate::preset::Preset) {
     install_fonts(ctx, &p.app.font);
 }
 
+/// Linux: tell the window the pages' light or dark, once a change. An X11 title bar the
+/// desktop draws takes it from the window (`_GTK_THEME_VARIANT`), and a window told nothing
+/// gets the desktop's default whatever Mode says. Not on macOS: a window told a theme hears
+/// no more of the system's, which Mode: System needs (#412).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn sync_window_theme(ctx: &egui::Context, light: bool) {
+    let id = egui::Id::unique("window-theme-light");
+    if ctx.data(|d| d.get_temp::<bool>(id)) != Some(light) {
+        ctx.data_mut(|d| d.insert_temp(id, light));
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+    }
+}
+
 pub fn install_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
+    // egui's theme is always Dark: the app draws light or dark itself (`Appearance`). Left
+    // on, egui would pin the window to that Dark too, and a pinned window hears nothing more
+    // from the system, so on macOS Mode: System stayed as it was at launch (#412).
+    ctx.options_mut(|o| o.sync_window_theme = false);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(14.0, 7.0);
@@ -1279,14 +1314,16 @@ fn visuals() -> egui::Visuals {
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
     v.menu_corner_radius = pr;
-    v.window_stroke = egui::Stroke::new(1.0, glass(0.08));
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: shade(if light() { 0.16 } else { 0.5 }) };
+    // egui's own popups (context menus, combo lists) sit on the glass language's hairline
+    // and a shadow that starts wide and quiet, not a hard drop.
+    v.window_stroke = egui::Stroke::new(1.0, glass(0.10));
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 14], blur: 40, spread: 0, color: shade(if light() { 0.14 } else { 0.46 }) };
     let r = egui::CornerRadius::same(p.chrome.radius.clamp(2.0, 28.0) as u8);
     for (w, fill) in [
-        (&mut v.widgets.inactive, glass(0.08)),
-        (&mut v.widgets.hovered, glass(0.14)),
-        (&mut v.widgets.active, glass(0.2)),
-        (&mut v.widgets.open, glass(0.14)),
+        (&mut v.widgets.inactive, glass(0.06)),
+        (&mut v.widgets.hovered, glass(0.10)),
+        (&mut v.widgets.active, glass(0.16)),
+        (&mut v.widgets.open, glass(0.10)),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
@@ -1302,6 +1339,35 @@ fn visuals() -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window isn't told a theme, so it keeps following the system's light or dark (#412).
+    #[test]
+    fn the_window_keeps_the_systems_theme() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "");
+        install_style(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let sent = out.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, egui::ViewportCommand::SetTheme(_)));
+        assert!(!sent);
+    }
+
+    /// Linux tells the window the pages' mode, once per change.
+    #[test]
+    fn the_window_is_told_the_pages_mode_once_per_change() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "");
+        install_style(&ctx);
+        let sent = |light: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sync_window_theme(ui.ctx(), light));
+            out.textures_delta.clear();
+            out.viewport_output.values().flat_map(|v| &v.commands).filter_map(|c| if let egui::ViewportCommand::SetTheme(t) = c { Some(*t) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(sent(false), [egui::SystemTheme::Dark]);
+        assert_eq!(sent(false), []);
+        assert_eq!(sent(true), [egui::SystemTheme::Light]);
+        assert_eq!(sent(true), []);
+    }
 
     /// How far past the top a page goes while a finger pulls it down from there and holds.
     #[cfg(not(target_os = "macos"))]

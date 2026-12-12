@@ -28,15 +28,15 @@
 
 <table>
   <tr>
-    <td width="50%"><img src="https://cdn.discordapp.com/attachments/1565450418471833781/1569333528259203203/Screenshot_2026-11-09_at_18.20.57.png?ex=6af901fd&is=6af7b07d&hm=42d0ea37750dd142aa2ce2c95beba1d7673637db09a617bd2360f23b5eb1576d&" alt="Full player with artwork, lyrics and controls"></td>
-    <td width="50%"><img src="https://cdn.discordapp.com/attachments/1565450418471833781/1569333526027964567/Screenshot_2026-11-09_at_18.19.42.png?ex=6af901fd&is=6af7b07d&hm=8adf5beb5d230d352acf02ca7752c9a9077be2841eac78fd7290245b49b5d9f2&" alt="Browse view with shelves and playback controls"></td>
+    <td width="50%"><img src="https://private-user-images.githubusercontent.com/113845412/727868408-16b02cf5-984b-4b61-a2de-2eac61bdbfce.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDA4LTE2YjAyY2Y1LTk4NGItNGI2MS1hMmRlLTJlYWM2MWJkYmZjZS5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT1mMzJiN2NhZDg0ZjI4NjdhOWYxNjBlY2I3ZjhjYTdhNmNiNjVlODA2N2VkMTc5YjQzYzQ4NjJlZmFkY2FlMTA2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.dIRkAEl6Au3JMe1P0N8DK-3vArL5L-bUabGpjUuwMBs" alt="Full player with artwork, lyrics and controls"></td>
+    <td width="50%"><img src="https://private-user-images.githubusercontent.com/113845412/727868410-1c886aa4-fcf3-461f-ad8a-f2060cfbfc00.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDEwLTFjODg2YWE0LWZjZjMtNDYxZi1hZDhhLWYyMDYwY2ZiZmMwMC5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT1lMzJhODUwNDY3YjdmOTI3MTNkNjM1NjRmNDc1YmIyMTgxMjUzMzIzOGUzMDFiYjFhNGM1ODYwOTdiMWI3YjY2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.g5hsqoQ_9oAewgoj0cYs39ZHRQpmB3qL050zhAeSdS0" alt="Browse view with shelves and playback controls"></td>
   </tr>
   <tr>
     <td align="center"><b>Player</b> — artwork, lyrics, queue and playback in one view</td>
     <td align="center"><b>Browse</b> — your music, shelves and navigation</td>
   </tr>
   <tr>
-    <td colspan="2"><img src="https://media.discordapp.net/attachments/1565450418471833781/1569333526925672529/Screenshot_2026-11-09_at_18.20.25.png?ex=6af901fd&is=6af7b07d&hm=b2b330b95238ee21839aa46ba3c4730031bf27cd9dfb9c4e756046805241f6b1" alt="BitChord interface and playback" width="100%"></td>
+    <td colspan="2"><img src="https://private-user-images.githubusercontent.com/113845412/727868406-6b8be8fd-e6bc-4c5a-9bb1-bc6a4cc6f567.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDA2LTZiOGJlOGZkLWU2YmMtNGM1YS05YmIxLWJjNmE0Y2M2ZjU2Ny5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT01NjdiM2E3OTU0YzQ4YzAzMjZmMDRhODY5ZDc4ZDUyZWZiZWZlOTg4ZmI0YWFjNDA2MWI0ZjY0MzM3YWViNTY2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.TolxKKJHnQCi3bYM90_C8MJxmfWeE8IM7PrFN875wp4" alt="BitChord interface and playback" width="100%"></td>
   </tr>
   <tr>
     <td colspan="2" align="center"><b>Desktop experience</b> — native UI, fast playback, and quality controls</td>
@@ -102,7 +102,11 @@ On Debian, Ubuntu and their derivatives you can instead download `bitchord_<vers
 
 On Arch Linux and its derivatives you can instead download `bitchord-<version>-1-x86_64.pkg.tar.zst` and run `sudo pacman -U ./bitchord-<version>-1-x86_64.pkg.tar.zst`, which also installs the libraries it needs. It doesn't update itself either: when a new version is out, the app says so and links to the new package, which installs over the old one the same way. To uninstall it, run `sudo pacman -R bitchord`.
 
-Sign-ins are kept in your keyring (GNOME Keyring or KWallet). To uninstall, run `~/.local/lib/bitchord/install.sh --uninstall`.
+On other x86-64 distributions with glibc 2.35 or newer (Ubuntu 22.04's) you can also download `bitchord-<version>-linux-x86_64.AppImage`, then run `chmod +x "bitchord-<version>-linux-x86_64.AppImage"` followed by `./bitchord-<version>-linux-x86_64.AppImage`, replacing `<version>` with the version you downloaded. It uses your system's libraries, so it needs GTK 3, WebKitGTK 4.1 and the other libraries the installer would put in, and FUSE to start. When an update is available, follow the download link and replace the old AppImage yourself. If the release has no AppImage for your system yet, the notice links to the release page.
+
+Sign-ins are kept in your keyring (GNOME Keyring or KWallet). To uninstall an AppImage, delete the downloaded AppImage file. If you installed with `install.sh`, uninstall that copy with `~/.local/lib/bitchord/install.sh --uninstall`.
+
+On builds that download their own updates, select **Restart to update** to install the download. Closing BitChord or selecting **Restart now** leaves the update uninstalled.
 
 **Updating from 2.0.2 or earlier:** your settings, queue, downloads and sign-ins move to the app's own data folder automatically the first time the new version starts — nothing to do, and nothing is deleted. (Before 2.0.3 the app kept its data, and its Discord and Last.fm links, under the names of its origin project, ytm-rs; it no longer does. Last.fm asks you to link it once more, and Discord presence needs the project's own Discord application, which the maintainers register separately.) If BitChord had taken over `ytm-rs://` links on your machine, the update gives them back to ytm-rs.
 

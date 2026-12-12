@@ -9,11 +9,14 @@ mod arrive;
 mod bar_swipe;
 mod collections;
 mod comments;
+mod connect;
 mod dev;
 mod dialogs;
+pub(crate) mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
+mod island_glass;
 mod jam;
 mod karaoke;
 mod keybinds;
@@ -37,13 +40,20 @@ mod shell;
 mod sorts;
 mod storage;
 mod titlebar;
-pub use mini::set_hwnd as set_mini_hwnd;
-pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
+pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
+pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
+#[cfg(target_os = "macos")]
+mod macos_menu;
+#[cfg(target_os = "macos")]
+pub use macos_menu::init as init_macos_menu;
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
+mod transition;
 mod recognize;
 mod undo;
+mod vector;
+mod visualizer;
 mod wheel;
 mod widgets;
 
@@ -90,6 +100,8 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// BitChord LAN Connect (remote control from Android).
+    Connect,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -222,10 +234,20 @@ pub enum Action {
     NotRecommended(Track),
 }
 
+/// Edit playlist's picture, changed.
+enum NewCover {
+    /// A picture picked, with its image URI and the JPEG to send.
+    Picked(String, Arc<[u8]>),
+    /// Back to YouTube Music's own cover.
+    Removed,
+}
+
 enum Dialog {
-    PickPlaylist(Vec<Track>),
+    /// `query` narrows the list down to the playlists whose names have its words.
+    PickPlaylist { tracks: Vec<Track>, query: String },
     NewPlaylist { title: String, tracks: Vec<Track> },
-    EditPlaylist { id: String, title: String, description: String, privacy: Option<String> },
+    /// `thumbs`: its cover now; `cover`: what Save does to it.
+    EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover>, pending_cover: Option<Receiver<anyhow::Result<Vec<u8>>>> },
     ConfirmDelete { id: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
     ConfirmClearCache,
@@ -520,6 +542,11 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
+    /// The glass surfaces' blur backend, for its GPU resources' teardown and the cover
+    /// feed (glass.rs).
+    glass: glass::Glass,
+    /// The player island's own glass: the page blurred under the pill (island_glass.rs).
+    island_glass: island_glass::Glass,
 
     // navigation
     page: Page,
@@ -562,14 +589,9 @@ pub struct App {
     reco_asked: Option<f64>,
     /// Home's local rows, off the same listening (rebuilt with the asks).
     home_rows: HomeRows,
-    /// The hero pager: which card is showing, and when it was switched to.
-    hero_page: usize,
-    hero_at: f64,
-    /// A gacha roll under way (see `hero::Gacha`).
-    gacha: Option<hero::Gacha>,
-    /// The song the last gacha roll landed on: the card's cover between rolls, so it
-    /// keeps saying what played instead of showing the pool's first song.
-    last_roll: Option<Track>,
+    /// The hero pager: which card is showing, the slide under way, the swipe, and the
+    /// gacha's reel (see `hero::Hero`).
+    hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
     /// The hero's discoveries: what each grew from and what it found.
@@ -678,13 +700,11 @@ pub struct App {
     /// The level volume normalization brings songs to.
     normalize: crate::audio::Normalize,
     log_volume: bool,
-    /// Pausing and playing again fade, rather than cut off and start at once.
-    pause_fade: bool,
     /// Songs end where they go silent for good.
     skip_silence: bool,
     high_quality: bool,
     backup_stream: bool,
-    /// Settings › Network › Allow local network scan, which AirPlay speakers need.
+    /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
     reveal_backup_setting: bool,
@@ -722,9 +742,10 @@ pub struct App {
     /// Songs' music videos, for the Song/Video switch: looked up once each (`None`: it has
     /// none, or the answer hasn't come yet).
     music_videos: HashMap<String, Option<crate::ytm::MusicVideo>>,
-    /// The output device picked in settings (cpal's id and its name, for when it's not
-    /// connected), and the devices last listed there.
-    output_device: Option<(String, String)>,
+    /// Where the music plays ("Play on"), and its name, for when it's not there; and the
+    /// sound cards last listed there.
+    destination: crate::destination::Destination,
+    destination_name: String,
     output_devices: Vec<crate::audio::OutputDevice>,
     radio_pending: bool,
     /// Radio seeds this session's autoplay has already grown from, so the queue
@@ -838,6 +859,29 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// Settings › Appearance: pages take their background and accent colours from
+    /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
+    /// page wears its own artwork's colours, and every other page stays as it stands.
+    dynamic_colours: bool,
+    /// With `dynamic_colours` on, the playing song's artwork colours stand in for the
+    /// page's own, so an artist page wears them even while another artist's plays.
+    dynamic_playing: bool,
+    /// The pages' artwork colours (the palette pass's `Art`) and the cover they were
+    /// taken from, by the page's id, kept once a fetch lands while `dynamic_colours`
+    /// shows them. The cover is the revision: a page that changed its art asks again.
+    page_arts: HashMap<String, (String, crate::art::Art)>,
+    /// The cover each page's artwork colours were asked for already this visit, by the
+    /// page's id, so a miss isn't asked again every frame; a new visit clears it so a
+    /// failure can retry, and a page whose art changed asks under its new cover.
+    page_art_asked: HashMap<String, String>,
+    /// The latest cover each page's artwork colours are for, whether asked for or
+    /// already cached, by the page's id. Unlike `page_art_asked` it survives a visit,
+    /// so a late answer for a cover the page has since replaced is told apart.
+    page_art_want: HashMap<String, String>,
+    /// What the background's colours wear: the source's key and its art, so the shader
+    /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
+    /// headers melt into the same colours.
+    worn: Option<(String, crate::art::Art)>,
     /// First-frame colours by song, kept when a decoder goes away.
     clip_art: std::collections::HashMap<String, crate::art::Art>,
     /// The frame just drawn had the playing song's animated cover up.
@@ -859,13 +903,9 @@ pub struct App {
     time_left: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
-    /// Play consecutive songs without a pause between them (Settings › Playback).
-    gapless: bool,
-    /// Crossfade between songs, and over how many seconds.
-    crossfade: bool,
-    /// DJ-style handoff: the next song eases in under the last one (see `audio::Ramp`).
-    automix: bool,
-    crossfade_secs: u32,
+    /// How songs run into each other, and how pausing, playing and skipping fade
+    /// (Settings › Playback's Transition section; see `crate::transition`).
+    transition: crate::transition::Settings,
     /// The equalizer: whether it's on, its bands (dB) and whether it keeps clear of clipping.
     eq_on: bool,
     eq_gains: crate::audio::eq::Gains,
@@ -877,7 +917,7 @@ pub struct App {
     /// Speed changes the tempo only, not the pitch (saved; on unless switched off).
     keep_pitch: bool,
     /// The next song starts because this one is ending: crossfade into it.
-    handoff: bool,
+    handoff: Option<crate::audio::Blend>,
     /// The handoff just begun, for the play that starts the next song to pick up.
     pending_mix: Option<MixFrom>,
     /// The song an Automix handoff came from, shown until the next one is louder.
@@ -916,6 +956,11 @@ pub struct App {
     /// Settings › Appearance: Now playing's edge volume as the half disc pressed on
     /// the window's border, rather than the bar (the default) the view grew up with.
     np_vol_dial: bool,
+    /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
+    /// visualizer, ported); Off leaves it out.
+    np_visualizer: visualizer::Style,
+    /// The visualizer's eased levels and how far they've come into view (not saved).
+    visualizer: visualizer::Drive,
     /// A queue row being dragged to a new place (see `row_drag`).
     row_drag: Option<row_drag::RowDrag>,
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
@@ -979,6 +1024,8 @@ pub struct App {
     wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
+    /// BitChord LAN Connect host & UI state.
+    connect: connect::ConnectUi,
     /// Listen together: the relay to use; empty for the app's own.
     jam_server: String,
     /// This device's ids on the relay. They are derived from the data directory the first
@@ -998,7 +1045,7 @@ pub struct App {
     update_nightly: bool,
     /// When the last automatic update check ran (app time, s).
     update_checked: Option<f64>,
-    update_announced: bool,
+    update_announced: std::collections::HashSet<String>,
     /// The newest .deb version whose "update is out" dialog was shown, so it isn't
     /// re-announced on every check (the sidebar keeps saying so until it's installed).
     update_seen: Option<String>,
@@ -1093,9 +1140,6 @@ pub struct App {
     zoom: f32,
 }
 
-/// Longest crossfade offered, in seconds.
-pub(super) const CROSSFADE_MAX: u32 = 12;
-
 /// The equalizer's bands as saved: ten comma-separated dB values.
 fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
     let mut out = [0.0; 10];
@@ -1129,6 +1173,7 @@ impl App {
         ch: Channels,
         media: Option<Media>,
         bg: Option<Background>,
+        glass: glass::Glass,
         no_tray: bool,
         storage: Option<&dyn eframe::Storage>,
     ) -> Self {
@@ -1234,6 +1279,7 @@ impl App {
         };
         let data_dir = backend.data_dir().to_owned();
         let listening_scope = backend.listening_scope();
+        let connect = connect::ConnectUi::new(&backend);
         let mut app = Self {
             backend,
             audio,
@@ -1270,6 +1316,8 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
+            glass,
+            island_glass: island_glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -1292,10 +1340,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
-            hero_page: 0,
-            hero_at: 0.0,
-            gacha: None,
-            last_roll: None,
+            hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),
             all_time_hits: Vec::new(),
@@ -1354,7 +1399,6 @@ impl App {
             watched_frame: 0.0,
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
             log_volume: get("log_volume").is_none_or(|v| v == "1"),
-            pause_fade: get("pause_fade").is_none_or(|v| v == "1"),
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
@@ -1379,7 +1423,8 @@ impl App {
             restricted_mode,
             playing_as: None,
             music_videos: HashMap::new(),
-            output_device: get("output_device").filter(|d| !d.is_empty()).map(|id| (id, get("output_device_name").unwrap_or_default())),
+            destination: crate::destination::Destination::parse(&get("output_device").unwrap_or_default()),
+            destination_name: get("output_device_name").unwrap_or_default(),
             output_devices: Vec::new(),
             updater: None,
             storage: Default::default(),
@@ -1416,7 +1461,7 @@ impl App {
             update_nightly: get("update_channel")
                 .filter(|_| !crate::update::flatpak())
                 .map_or_else(|| crate::update::is_nightly(&crate::update::build_version()), |v| v == "nightly"),
-            update_announced: false,
+            update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
             notes_dialog: None,
             // First launch of a newer version than last time: show what changed.
@@ -1445,6 +1490,12 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
+            dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
+            page_arts: HashMap::new(),
+            page_art_asked: HashMap::new(),
+            page_art_want: HashMap::new(),
+            worn: None,
             clip_art: Default::default(),
             clip_shown: false,
             clip_leads: None,
@@ -1500,14 +1551,11 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
-            gapless: get("gapless").is_none_or(|v| v == "1"),
-            crossfade: get("crossfade").is_some_and(|v| v == "1"),
-            automix: get("automix").is_some_and(|v| v == "1"),
-            handoff: false,
+            transition: crate::transition::Settings::load(&get),
+            handoff: None,
             pending_mix: None,
             mix_from: None,
             sleep: None,
-            crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
             eq_no_clip: get("eq_no_clip").is_none_or(|v| v == "1"),
@@ -1529,6 +1577,8 @@ impl App {
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
             // The bar is the default; the dial is a choice.
             np_vol_dial: get("np_vol_dial").is_some_and(|v| v == "1"),
+            np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
+            visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
@@ -1562,6 +1612,7 @@ impl App {
             recognizing: Default::default(),
             wayland: false,
             jam: Default::default(),
+            connect,
             jam_server: String::new(),
             jam_user: String::new(),
             jam_device: String::new(),
@@ -1617,6 +1668,7 @@ impl App {
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
+            Ok("connect") => app.go(Page::Connect),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
@@ -1680,11 +1732,14 @@ impl App {
         }
         app.rebuild_home_rows();
         app.audio.set_normalize(app.normalize);
-        app.set_gapless();
-        app.set_crossfade();
-        app.audio.set_pause_fade(app.pause_fade);
+        app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        // The saved repeat goes out now, not on the first frame: a widget can ask as soon
+        // as the name appears.
+        if let Some(m) = &mut app.media {
+            m.sync_modes(app.queue.shuffled(), app.queue.repeat);
+        }
         app
     }
 
@@ -1770,6 +1825,9 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // A new visit may ask again for colours a fetch missed last time; within the
+        // visit the set still dedupes, so a failure isn't a request a frame.
+        self.page_art_asked.clear();
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
@@ -2048,14 +2106,18 @@ impl App {
         Some(widgets::MotionSprite { id: tex.id(), size: tex.size_vec2() })
     }
 
-    /// The accent and background to [`Self::cover_colours`], crossfading there.
+    /// The playing cover's colours arrived: the accent wears them (now playing reads
+    /// it from here), the glass surfaces' cover feed takes them, and the background
+    /// follows where [`Self::worn_source`] says they're wanted.
     fn show_cover_colours(&mut self, now: f64) {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
-        if let Some(bg) = &self.bg {
-            bg.set_art(art);
-        }
-        self.art_changed = now;
+        // The wgpu blur frosts this cover, so its glass surfaces change with the track.
+        self.glass.feed_art(&art);
+        // The background and the pages' accent follow [`Self::worn_source`]: now
+        // playing keeps this cover's colours, the pages wear them only where Settings
+        // › Appearance says (`sync_colours`, run every frame).
+        self.sync_colours(now);
     }
 
     /// The playing song's cover colours, preferring its visible animated cover.
@@ -2067,6 +2129,111 @@ impl App {
             .or_else(|| self.track_art.as_ref().filter(|_| self.art_key.as_deref() == Some(id)))
     }
 
+    /// What the background and the pages' accent wear: the source's key, naming where
+    /// the colours came from so a change feeds the shader once, and the art itself.
+    /// Now playing keeps the playing cover's colours whatever the switches say — the
+    /// overlay paints over this same background and with this same accent; its art
+    /// still arriving keeps the song before's palette up (the idle backdrop when
+    /// there is none), so the two never mix songs. The pages follow Settings ›
+    /// Appearance: with dynamic colours
+    /// on, an artist, album or playlist page wears artwork colours — the playing
+    /// song's with the override on, else the page's own — and every other page (and
+    /// the feature off, its default) wears the idle backdrop, the app as it stands
+    /// with nothing playing. The accent's side of this decision, read per widget
+    /// draw, is [`Self::worn_accent`].
+    fn worn_source(&self) -> Option<(String, crate::art::Art)> {
+        if self.np_open {
+            if let Some(id) = self.current_id()
+                && let Some(art) = self.cover_colours()
+            {
+                // A clip's colours stand in for the still cover's while it leads, and the
+                // key says which, so the handover between the two refeeds.
+                let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+                return Some((format!("{kind}:{id}"), art.clone()));
+            }
+            // The song's cover is still on its way: the song before's palette stays up,
+            // background and accent alike, rather than a page's colours under another
+            // song's accent. With no song before to keep, the idle backdrop.
+            return Some(self.track_art.clone().map_or_else(
+                || ("idle".into(), crate::art::idle()),
+                |art| (format!("track:{}", self.art_key.as_deref().unwrap_or("wait")), art),
+            ));
+        }
+        if !self.dynamic_colours {
+            return Some(("idle".into(), crate::art::idle()));
+        }
+        let (id, key) = match &self.page {
+            Page::Artist(id) => (id, format!("artist:{id}")),
+            Page::Album(id) | Page::Playlist(id) => (id, format!("list:{id}")),
+            _ => return Some(("idle".into(), crate::art::idle())),
+        };
+        // The playing song stands in only on the pages that wear artwork at all:
+        // Home, Search and the rest keep the idle backdrop even with this on.
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            let id = self.current_id().unwrap_or_default();
+            let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+            return Some((format!("{kind}:{id}"), art.clone()));
+        }
+        // A page whose artwork hasn't landed (or answered a miss) wears the idle
+        // backdrop, the same as opening it from idle: keeping the last page's colours
+        // here would paint one page in another's sleeve.
+        self.page_arts.get(id).map(|(_, a)| (key, a.clone())).or(Some(("idle".into(), crate::art::idle())))
+    }
+
+    /// The background wears [`Self::worn_source`]: fed when its source changes, since
+    /// `set_art` starts a crossfade and a feed per frame would never let it finish.
+    /// `self.worn` keeps what was fed, for the pages' full-bleed headers, which melt
+    /// into the same colours ([`shell::page_line_color`]).
+    fn sync_colours(&mut self, now: f64) {
+        let Some((key, art)) = self.worn_source() else { return };
+        // Same key, same art: the background is already this. A retry that replaced
+        // the art under the same key (a cover that failed, then arrived) still feeds.
+        if self.worn.as_ref().is_some_and(|(k, a)| *k == key && *a == art) {
+            return;
+        }
+        self.worn = Some((key, art.clone()));
+        if let Some(bg) = &self.bg {
+            bg.set_art(art);
+        }
+        self.art_changed = now;
+    }
+
+    /// The current scoped page's artwork colours, asked for on each visit while
+    /// dynamic colours show them and until a fetch lands: the artist's banner (its
+    /// avatar when there's no banner) or the collection's cover, through the same
+    /// palette pass the playing cover's takes (`Req::Art`, answered under a `page:` key).
+    fn page_art_request(&mut self) {
+        if !self.dynamic_colours {
+            return;
+        }
+        let (id, url) = match &self.page {
+            Page::Artist(id) => (
+                id,
+                self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
+                    crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
+                }),
+            ),
+            Page::Album(id) | Page::Playlist(id) => {
+                (id, self.lists.get(id).and_then(|o| crate::model::pick(&o.c.thumbs, 544).map(str::to_owned)))
+            }
+            _ => return,
+        };
+        let Some(url) = url else { return };
+        // The identity a late answer is measured against, kept even when the cover is
+        // already cached and no request goes out.
+        self.page_art_want.insert(id.clone(), url.clone());
+        // The same cover, already asked for or worn: nothing to do. A page whose cover
+        // changed (a playlist's new art) asks again under the new URL, while a miss of
+        // the same one still isn't a request a frame.
+        let asked = self.page_art_asked.get(id.as_str()).is_some_and(|u| *u == url);
+        let known = self.page_arts.get(id.as_str()).is_some_and(|(u, _)| *u == url);
+        if asked || known {
+            return;
+        }
+        self.page_art_asked.insert(id.clone(), url.clone());
+        self.backend.request(Req::Art { key: format!("page:{id}"), url: Some(url) });
+    }
+
     /// The animated cover went off screen (Now playing closed, the window hidden): the
     /// colours go back to the still cover's if they were the clip's.
     fn drop_cover_clip(&mut self, now: f64) {
@@ -2075,8 +2242,46 @@ impl App {
         }
     }
 
+    /// The art the background's colours wear ([`Self::worn_source`]), for the pages'
+    /// full-bleed headers, which melt into the colour the shader paints under them.
+    fn worn_art(&self) -> Option<&crate::art::Art> {
+        self.worn.as_ref().map(|(_, a)| a)
+    }
+
+    /// The accent [`Self::worn_source`]'s colours carry, read without building or
+    /// cloning a backdrop — `accent_color` runs for every widget drawn, and the art
+    /// behind the source is a 64×64 image a clone per read would copy for nothing.
+    /// The branches stand where [`Self::worn_source`]'s do, so the two keep deciding
+    /// the same thing.
+    fn worn_accent(&self) -> Option<Color32> {
+        if self.np_open {
+            // Same branches as `worn_source`: the playing cover, else the song before's
+            // palette while the new one's art is on its way.
+            return Some(self.cover_colours().map(|a| a.accent).or_else(|| self.track_art.as_ref().map(|a| a.accent)).unwrap_or(crate::art::IDLE_ACCENT));
+        }
+        if !self.dynamic_colours {
+            return Some(crate::art::IDLE_ACCENT);
+        }
+        let id = match &self.page {
+            Page::Artist(id) | Page::Album(id) | Page::Playlist(id) => id,
+            _ => return Some(crate::art::IDLE_ACCENT),
+        };
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            return Some(art.accent);
+        }
+        match self.page_arts.get(id) {
+            Some((_, art)) => Some(art.accent),
+            // The page's art hasn't landed: idle, the same choice the background makes,
+            // so the accent never keeps another page's sleeve while the backdrop idles.
+            None => Some(crate::art::IDLE_ACCENT),
+        }
+    }
+
     fn accent_color(&self) -> Color32 {
-        let c = self.look().accent(self.accent);
+        // Now playing wears the playing cover's accent (the song before's while the new
+        // art is on its way); the pages wear their scoped artwork's, or the idle
+        // backdrop's when nothing adapts — the app as it stands with nothing playing.
+        let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -2106,10 +2311,10 @@ impl App {
         }
     }
 
-    /// Height of the bottom player area: the capsule's 56 points plus the margin it
+    /// Height of the bottom player area: the capsule's 50 points plus the margin it
     /// floats on.
     fn bar_height(&self) -> f32 {
-        86.0
+        80.0
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -2159,6 +2364,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
                 self.anim_bg = true;
@@ -2173,6 +2379,9 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                if self.np_visualizer == visualizer::Style::Off {
+                    self.np_visualizer = visualizer::Style::default();
+                }
             }
         }
         theme::set_motion(!self.reduce_motion);
@@ -2202,9 +2411,16 @@ impl eframe::App for App {
         }
         self.clip_shown = false;
         self.sync_look();
+        self.page_art_request();
         self.pump(ctx, now);
+        // The background's colours follow the page, the now-playing state and the
+        // switches, decided here so every change lands in one place — after the pump so
+        // a page's art answered this pass is worn by the same pass that draws it.
+        self.sync_colours(now);
         self.sync_sleep();
         self.sync_staged();
+        // The queue may have turned onto the same album's songs or away from them.
+        self.sync_transition();
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -2224,6 +2440,7 @@ impl eframe::App for App {
             if let Some(wait) = m.sync_volume(self.audio.volume()) {
                 ctx.request_repaint_after(wait);
             }
+            m.sync_modes(self.queue.shuffled(), self.queue.repeat);
         }
         self.request_lyric_extras();
         // Upload: files from the picker. Files dropped on the window are local music:
@@ -2267,6 +2484,7 @@ impl eframe::App for App {
             self.apply(a);
         }
         jam::tick(self, ctx);
+        connect::tick(self, ctx);
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
         // The Discord sign-in window landed: file the account, bring the gateway up.
@@ -2325,6 +2543,8 @@ impl eframe::App for App {
         self.mini.tick(ctx, now);
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         if let Some((slot, result)) = self.discord_artwork.take_import() {
             match result {
@@ -2344,6 +2564,7 @@ impl eframe::App for App {
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
         if self.window_hidden {
+            self.visualizer.hide();
             if self.playing() || self.buffering {
                 ctx.request_repaint_after(Duration::from_millis(250));
             } else {
@@ -2438,11 +2659,19 @@ impl eframe::App for App {
 
         self.sync_ratings(&ctx, now);
         self.sync_look();
+        // Shortcuts above can open or close now playing (or move the page) after `logic`
+        // synchronized: catch the colours up before the accent and background read them.
+        self.sync_colours(now);
+        // The glass materials read this off the static, not off the app: the widgets that
+        // draw surfaces can't see `self` (glass.rs).
+        glass::set_blur_enabled(!self.disable_blur);
         let look = self.look();
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
         let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
         let light = self.light_pages(&ctx) && np < 0.5 && !self.fullscreen;
         theme::set_mode(&ctx, light);
+        #[cfg(target_os = "linux")]
+        theme::sync_window_theme(&ctx, self.light_pages(&ctx));
         if self.chrome_applied.as_deref() != Some(look.id.as_str()) {
             if self.chrome_applied.is_none() {
                 ctx.add_texture_loader(Arc::new(crate::images::Textures::default()));
@@ -2468,6 +2697,9 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        if layout != mini::Layout::Full || np <= 0.001 {
+            self.visualizer.hide();
+        }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
         // Picture in picture comes before the rest: the video fills the window, and the
@@ -2482,6 +2714,13 @@ impl eframe::App for App {
                 shell::toast(self, &ctx, now);
             }
             self.mini.fade_in(&ctx, now, Color32::BLACK);
+            dev_screenshot(&ctx, now);
+            return;
+        }
+        // The pill draws itself, its card, its shape and the toast.
+        if layout == mini::Layout::Mini && mini::pill_active() {
+            mini::pill(self, ui, now);
+            self.draw_backup_prompt(&ctx, true);
             dev_screenshot(&ctx, now);
             return;
         }
@@ -2508,29 +2747,39 @@ impl eframe::App for App {
         }
         if !self.fullscreen && covered {
             // Now playing hides the pages: the player bar keeps its full-width place.
+            let page = screen;
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
-                .show(ui, |ui| shell::player_bar(self, ui, now, false));
+                .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
             let side_alpha = app_style.sidebar_alpha.clamp(0.0, 1.0);
+            let accent = self.accent_color();
             // The logo's row is 32 points tall. On macOS it starts below the traffic
             // lights, which have the top row to themselves.
             let below = titlebar::below_lights(&ctx) as i8;
             let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
-            let side_frame = match app_style.sidebar {
-                SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
-                SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
-                SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).inner_margin(side_margin),
-                SidebarStyle::Floating => egui::Frame::new()
-                    .fill(theme::panel(side_alpha.max(0.3)))
-                    .stroke(egui::Stroke::new(1.0, theme::glass(0.08)))
-                    .corner_radius(egui::CornerRadius::same(theme::panel_radius().max(12)))
-                    .outer_margin(egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 })
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            // The glass sidebar's frame is see-through: the frosted panel is painted
+            // inside, at the rect the margins leave (glass.rs), so the animated
+            // background blurs through it instead of standing under a flat veil.
+            let (side_frame, side_glass) = match app_style.sidebar {
+                SidebarStyle::Glass => (
+                    egui::Frame::new().inner_margin(side_margin),
+                    Some((side_margin, glass::Material::panel(accent, side_alpha, 0.0))),
+                ),
+                SidebarStyle::Transparent => (egui::Frame::new().inner_margin(side_margin), None),
+                SidebarStyle::Solid => (egui::Frame::new().fill(look.solid()).inner_margin(side_margin), None),
+                SidebarStyle::Floating => {
+                    let outer = egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 };
+                    let inner = egui::Margin::symmetric(12, 14);
+                    (
+                        egui::Frame::new().outer_margin(outer).inner_margin(inner),
+                        Some((inner, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),
+                    )
+                }
             };
             // As wide as it's drawn: the rail's width once collapsed.
             let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
@@ -2540,26 +2789,39 @@ impl eframe::App for App {
                 .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
-                .show(ui, |ui| shell::sidebar(self, ui));
+                .show(ui, |ui| {
+                    if let Some((margin, m)) = &side_glass {
+                        glass::frame_glass(ui, *margin, m);
+                    }
+                    shell::sidebar(self, ui)
+                });
             let section = ui.available_rect_before_wrap();
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
                 let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
                 let w = shell::queue_w(self, room);
+                let queue_margin = egui::Margin { left: 14, right: titlebar::edge_inset() as i8, top: 16, bottom: 16 };
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
                     // Only the scroll bar's strip stays off the window's edge (and the
                     // resize border): the bar hugs the edge there, clear of the rows.
-                    .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin { left: 14, right: titlebar::edge_inset() as i8, top: 16, bottom: 16 }))
+                    .frame(egui::Frame::new().inner_margin(queue_margin))
                     .show_separator_line(false)
-                    .show(ui, |ui| shell::queue_drawer(self, ui));
+                    .show(ui, |ui| {
+                        glass::frame_glass(ui, queue_margin, &glass::Material::panel(accent, 0.42, 0.0));
+                        shell::queue_drawer(self, ui);
+                    });
                 // Once it's all the way out: the left edge drags.
                 if q >= 1.0 {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
                 }
             }
             let main_right = ui.available_rect_before_wrap().right();
+            // The main section's room, so the island centres on the page and glides to
+            // it as the sidebars come and go — held where it stands while the pointer
+            // rests on it, so its buttons stay under the pointer (Sonora's island).
+            let page = egui::Rect::from_min_max(egui::pos2(section.left(), screen.top()), egui::pos2(main_right, screen.bottom()));
             egui::CentralPanel::default()
                 // Nothing at the right: the pages' scroll bar hugs the window's edge (the
                 // page keeps its own gutter inside), like the base this fork came from.
@@ -2571,15 +2833,20 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     pages::page(self, ui, now);
                 });
-            // The player: a frosted strip over the bottom of the main section, above the
-            // pages, so their last rows fade under it instead of stopping at a seam.
-            let strip = egui::Rect::from_min_max(egui::pos2(section.left(), screen.bottom() - self.bar_height()), egui::pos2(main_right, screen.bottom()));
+            // The player: a floating island over the page's foot, whose last rows scroll under
+            // it to the window's foot rather than stopping at a seam. The Area holds only the
+            // island's own room — the pill and the band its swipes cover — so nothing on the
+            // page above it answers to the player.
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(page.left(), screen.bottom() - shell::island_band()),
+                egui::pos2(main_right, screen.bottom()),
+            );
             egui::Area::new(egui::Id::unique("player-bar"))
                 .fixed_pos(strip.min)
                 .order(egui::Order::Middle)
                 .show(&ctx, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                        shell::player_bar(self, ui, now, true);
+                        shell::player_bar(self, ui, now, true, page);
                     });
                 });
         }
@@ -2690,7 +2957,6 @@ impl eframe::App for App {
         storage.set_string("account_cache", cache.and_then(|c| serde_json::to_string(&c).ok()).unwrap_or_default());
         storage.set_string("normalize", self.normalize.key().to_owned());
         storage.set_string("log_volume", b(self.log_volume));
-        storage.set_string("pause_fade", b(self.pause_fade));
         storage.set_string("skip_silence", b(self.skip_silence));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
@@ -2709,9 +2975,8 @@ impl eframe::App for App {
         storage.set_string("restricted_mode", b(self.restricted_mode));
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
-        let (device, device_name) = self.output_device.clone().unzip();
-        storage.set_string("output_device", device.unwrap_or_default());
-        storage.set_string("output_device_name", device_name.unwrap_or_default());
+        storage.set_string("output_device", self.destination.key());
+        storage.set_string("output_device_name", self.destination_name.clone());
         // eframe has just saved the window's geometry. Minimized or in the tray that's
         // 0×0 at -32000, which would reopen as a speck: keep the last real one instead.
         if self.window_hidden {
@@ -2767,6 +3032,8 @@ impl eframe::App for App {
             storage.set_string("font", theme::font_choice());
         }
         storage.set_string("accent_controls", b(self.accent_controls));
+        storage.set_string("dynamic_colours", b(self.dynamic_colours));
+        storage.set_string("dynamic_playing", b(self.dynamic_playing));
         storage.set_string("anim_bg", b(self.anim_bg));
         storage.set_string("reactive_bg", b(self.reactive_bg));
         if dev_var("YTM_VISUAL").is_none() {
@@ -2795,10 +3062,7 @@ impl eframe::App for App {
         storage.set_string("source_priority", self.source_order.iter().map(|k| k.key()).collect::<Vec<_>>().join("\n"));
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
-        storage.set_string("gapless", b(self.gapless));
-        storage.set_string("crossfade", b(self.crossfade));
-        storage.set_string("automix", b(self.automix));
-        storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
+        self.transition.save(storage);
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
@@ -2814,6 +3078,7 @@ impl eframe::App for App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
         storage.set_string("np_vol_dial", b(self.np_vol_dial));
+        storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
             storage.set_string("visual_preset", self.visual.key().to_owned());
@@ -2836,9 +3101,14 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.connect.host.stop();
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
+        }
+        // The glass blur's programs and framebuffers go while the GL context is current.
+        if let Some(gl) = gl {
+            self.glass.destroy(gl);
         }
         // Presence doesn't come down with the app on its own — Discord keeps showing
         // it for a while after the app behind it goes — so the card goes here, before
@@ -2859,14 +3129,12 @@ impl eframe::App for App {
         // update is `main`'s to take, after `run_native` has torn eframe's storage
         // (and the background thread that writes app.ron) down — here that write
         // would still be on its way, and a backup taken off it could race it.
-        let update_ready = self.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { .. }));
         if let Some(u) = &self.updater
             && self.restart_for_update
         {
             u.install(true);
-        }
-        if self.restart_app && !update_ready {
-            relaunch();
+        } else if self.restart_app {
+            crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -2898,24 +3166,6 @@ fn dedupe_hires<'a>(links: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// The heights offered for music videos. Decoding is on the CPU: 720p is easy, 1080p takes
 /// about three times as much.
 const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
-
-/// Start this exe again once this process has saved and exited.
-fn relaunch() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    log::info!("restarting");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
-        let _ = std::process::Command::new("cmd").arg("/C").raw_arg(&script).creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new(exe).spawn();
-    }
-}
 
 /// The last unfiltered Home feed, shown at launch until the new one arrives.
 #[derive(serde::Serialize, serde::Deserialize)]

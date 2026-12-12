@@ -15,9 +15,12 @@ out=$3
 [ -f "$bin" ] && [ -n "$version" ] && [ -n "$out" ] || { echo "usage: $0 <binary> <version> <out dir>"; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-# A nightly (2.1.0-nightly.20261111) comes after its version, and before the next, as
-# in the app's own updater.
-debver=$(echo "$version" | sed 's/-nightly\./+nightly./')
+# A nightly is named after the version it leads up to (2.0.3-nightly.20261203): `~` puts
+# it before that version and after the one before, as in the app's own updater. The
+# file keeps the name copies before this change look for, with `+` (2.0.3+nightly.20261203):
+# dpkg and apt go by the Version inside.
+debver=$(echo "$version" | sed 's/-nightly\./~nightly./')
+filever=$(echo "$version" | sed 's/-nightly\./+nightly./')
 case $(uname -m) in
     x86_64) arch=amd64 ;;
     aarch64) arch=arm64 ;;
@@ -35,6 +38,7 @@ ln -s ../lib/bitchord/bitchord "$pkg/usr/bin/bitchord"
 install -Dm644 "$root/linux/bitchord.desktop" "$pkg/usr/share/applications/bitchord.desktop"
 install -Dm644 "$root/assets/icon/icon.png" "$pkg/usr/share/icons/hicolor/256x256/apps/bitchord.png"
 install -Dm644 "$root/LICENSE" "$pkg/usr/share/doc/bitchord/copyright"
+install -Dm644 "$root/linux/LICENSE-openssl.txt" "$pkg/usr/share/doc/bitchord/LICENSE-openssl.txt"
 chmod 644 "$pkg/usr/lib/bitchord/deb.txt"
 
 # The libraries it links, at the versions it was built against. The tray's
@@ -66,6 +70,6 @@ Description: Native BitChord client
 EOF
 
 mkdir -p "$out"
-deb="$out/bitchord_${debver}_$arch.deb"
+deb="$out/bitchord_${filever}_$arch.deb"
 dpkg-deb --build --root-owner-group "$pkg" "$deb"
 echo "Built $deb"

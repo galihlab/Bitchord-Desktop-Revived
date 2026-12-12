@@ -254,7 +254,7 @@ impl App {
             }
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist(tracks)); }
+                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
                 else { self.toast("Sign in to edit playlists"); }
             }
             Action::RemoveFromPlaylist(mut rows) => {
@@ -285,6 +285,7 @@ impl App {
                 if let Some(c) = self.current_collection().filter(|c| !c.is_album) {
                     self.dialog = Some(Dialog::EditPlaylist {
                         id: c.id.clone(), title: c.title.clone(), description: c.description.clone().unwrap_or_default(), privacy: None,
+                        thumbs: c.thumbs.clone(), cover: None, pending_cover: None,
                     });
                 }
             }

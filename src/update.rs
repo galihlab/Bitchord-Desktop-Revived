@@ -1,20 +1,12 @@
 //! Automatic updates from GitHub releases.
 //!
-//! The installed app (Inno Setup, per-user) checks the latest release at startup and
-//! every few hours, downloads a newer installer in the background, and runs it
-//! silently when the app closes, or right away when the user picks "Restart to
-//! update". The portable build (a `portable.txt` beside the exe) downloads the new
-//! portable zip instead and swaps the exe in place as it closes. On Linux, a copy
-//! put in place by `install.sh` (an `install.txt` beside the binary) downloads the new
-//! tarball and renames the new binary over itself as it closes. On macOS, the copy
-//! installed from the disk image downloads the new one and puts the app from it in
-//! place of its own as it closes. A copy from the Linux .deb (a `deb.txt` beside the
-//! binary, in /usr/lib/bitchord) can't replace itself: it only says a new version is
-//! out ([`State::Available`]), and the new .deb installs over it. The Arch package (a
-//! `pacman.txt` there instead) does the same with the new package. A Flatpak (which
-//! always has `/.flatpak-info`) only says so too, and is updated through Flatpak. Every
-//! platform has a portable build too (a `portable.txt` marker; inside the app bundle on
-//! macOS), which updates from the portable download. Dev builds never update themselves.
+//! Installed and portable builds download the package for their platform and apply
+//! it only when the user selects "Restart to update". Ordinary quit and restart
+//! leave it pending. Dev builds never update themselves.
+//!
+//! Linux .deb and Arch packages link to the new package, and Flatpak updates
+//! through Flatpak. AppImages link to the new image for manual replacement,
+//! or to the release page if it was published without an image for this system.
 //!
 //! A download is checked against the SHA-256 GitHub's API gives for it before it's
 //! unpacked or run, as is one kept from an earlier check.
@@ -34,6 +26,9 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
+mod appimage;
+
 const LATEST: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases/latest";
 const ALL_RELEASES: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases";
 const BY_TAG: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases/tags/v";
@@ -48,9 +43,9 @@ pub enum State {
     Checking,
     UpToDate,
     /// A newer version is out, for a copy that can't install it itself (the .deb, the
-    /// Arch package, a Flatpak): `url` is its package (for a Flatpak, the release's
-    /// page, unused).
-    Available { version: String, url: String },
+    /// Arch package, a Flatpak, or an AppImage that needs manual updating). The
+    /// URL points to the package or, if unavailable, to the release page.
+    Available { version: String, url: String, appimage_missing: bool },
     Downloading { version: String, percent: u8 },
     /// `installer` is the setup exe, or for the portable build the new bitchord.exe.
     Ready { version: String, installer: PathBuf },
@@ -70,12 +65,11 @@ pub struct Updater {
 /// What a nightly's version has between the base version and its build number.
 const NIGHTLY: &str = "-nightly.";
 
-/// The version this was built as: a nightly build adds its build number.
+/// The version this was built as: the release workflow's (`YTM_VERSION`), which for a
+/// nightly is the version it leads up to with its build number
+/// (`2.0.3-nightly.20261203` from Cargo.toml's 2.0.2), or Cargo.toml's.
 pub fn build_version() -> String {
-    match option_env!("YTM_NIGHTLY").filter(|n| !n.is_empty()) {
-        Some(n) => format!("{}{NIGHTLY}{n}", env!("CARGO_PKG_VERSION")),
-        None => env!("CARGO_PKG_VERSION").to_owned(),
-    }
+    option_env!("YTM_VERSION").filter(|v| !v.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION")).to_owned()
 }
 
 pub fn current_version() -> String {
@@ -120,6 +114,13 @@ pub fn pacman() -> bool {
     *PACMAN.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("pacman.txt").exists())).unwrap_or(false))
 }
 
+/// Whether this copy runs from the AppImage, which marks it with `appimage.txt` beside
+/// the binary inside it.
+pub fn appimage() -> bool {
+    static APPIMAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APPIMAGE.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("appimage.txt").exists())).unwrap_or(false))
+}
+
 /// Whether this copy runs as a Flatpak. Flatpak owns it, so like the .deb it never
 /// replaces itself, and there's no package to download either: Flatpak updates it.
 pub fn flatpak() -> bool {
@@ -134,10 +135,10 @@ fn in_flatpak(info: &Path, pretend: bool) -> bool {
     pretend || info.is_file()
 }
 
-/// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak):
-/// it only says a new version is out.
+/// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak),
+/// or it's an AppImage: it only says a new version is out.
 pub fn packaged() -> bool {
-    flatpak() || deb() || pacman()
+    flatpak() || deb() || pacman() || appimage()
 }
 
 /// What to do with the new version, for a copy a package manager owns. A Flatpak
@@ -147,6 +148,8 @@ pub fn package_step() -> &'static str {
         "This copy updates through Flatpak: run flatpak update, or check your software store."
     } else if pacman() {
         "Download the new package and install it over this one with sudo pacman -U."
+    } else if appimage() {
+        "Download the new AppImage and use it in place of this one."
     } else {
         "Download the new .deb and open it to install it over this one."
     }
@@ -157,15 +160,17 @@ fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|x| x == "app"))
 }
 
-/// A version as the .deb has it: a nightly (`2.0.2-nightly.20261114`) comes after its
-/// version there too (`2.0.2+nightly.20261114`).
+/// A version as the .deb's file name has it: a nightly (`2.0.3-nightly.20261203`) as
+/// `2.0.3+nightly.20261203`, the name copies before this change look for. Inside,
+/// linux/deb.sh gives the package `2.0.3~nightly.20261203`, which dpkg puts before 2.0.3.
 fn deb_version(version: &str) -> String {
     version.replacen(NIGHTLY, "+nightly.", 1)
 }
 
-/// The Arch package's file, as linux/arch.sh builds it: pkgver can't have a hyphen, so
-/// a nightly (`2.0.2-nightly.20261114`) is `2.0.2.nightly.20261114`, which pacman puts
-/// after its version too.
+/// The Arch package's file, as linux/arch.sh names it: a nightly
+/// (`2.0.3-nightly.20261203`) as `2.0.3.nightly.20261203`, the name copies before this
+/// change look for. Inside, its pkgver is `2.0.3nightly.20261203`, which pacman puts
+/// before 2.0.3.
 fn pacman_package(version: &str, arch: &str) -> String {
     format!("bitchord-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
 }
@@ -176,13 +181,16 @@ fn pacman_package(version: &str, arch: &str) -> String {
 /// zip, and on Linux an installer tarball (installed by `install.sh`), a `-portable-`
 /// one, a .deb and an Arch package; a copy a package manager owns instead points at
 /// the new package, which installs over it. A release without this asset yet reads as
-/// up to date, so a platform the workflow doesn't build (ARM64 Linux, say) just never
-/// updates.
+/// up to date except for supported AppImages, whose release can be published
+/// even when their build failed.
 fn asset_name(version: &str) -> String {
     let portable = portable_dir().is_some();
     let arch = std::env::consts::ARCH;
     if cfg!(target_os = "linux") && pacman() {
         return pacman_package(version, arch);
+    }
+    if cfg!(target_os = "linux") && appimage() {
+        return format!("bitchord-{version}-linux-{arch}.AppImage");
     }
     if cfg!(target_os = "linux") && deb() {
         let arch = if arch == "x86_64" { "amd64" } else if arch == "aarch64" { "arm64" } else { arch };
@@ -199,6 +207,35 @@ fn asset_name(version: &str) -> String {
         (if cfg!(target_arch = "aarch64") { "-arm64" } else { "" }.to_owned(), "exe")
     };
     if portable { format!("bitchord-portable-{version}{suffix}.zip") } else { format!("bitchord-setup-{version}{suffix}.{setup}") }
+}
+
+fn release_page(tag: &str) -> String {
+    let mut page = url::Url::parse(RELEASES).expect("valid release base URL");
+    page.path_segments_mut().expect("GitHub URL supports path segments").extend(["tag", tag]);
+    page.into()
+}
+
+enum ReleaseAsset<'a> {
+    Notice(State),
+    Download { asset: &'a serde_json::Value, url: &'a str },
+}
+
+fn release_asset<'a>(release: &'a serde_json::Value, tag: &str, version: &str, want: &str, supported_image: bool, notify_only: bool) -> anyhow::Result<ReleaseAsset<'a>> {
+    let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want)) else {
+        log::info!("update: release {tag} has no {want} yet");
+        let state = if supported_image {
+            State::Available { version: version.to_owned(), url: release_page(tag), appimage_missing: true }
+        } else {
+            State::UpToDate
+        };
+        return Ok(ReleaseAsset::Notice(state));
+    };
+    let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
+    if supported_image || notify_only {
+        log::info!("update: {version} is out");
+        return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), appimage_missing: false }));
+    }
+    Ok(ReleaseAsset::Download { asset, url })
 }
 
 /// The portable build's folder: the download ships a `portable.txt` beside the exe
@@ -231,8 +268,12 @@ pub fn clean_portable() {
 }
 
 /// `a` is newer than `b` (dotted numeric versions, a leading "v" ignored). A nightly
-/// (`2.0.2-nightly.20261114`) is built from main after that version's release, so it's
-/// newer than the release and older than the next one.
+/// (`2.0.3-nightly.20261203`) is named after the version it leads up to, so it's older
+/// than that release and newer than any lower version; nightlies of a version go by
+/// build. Nightlies before this were named after the release before them
+/// (`2.0.2-nightly.20261202`, built after 2.0.2), so they count as before it now:
+/// only copies from before this run them, and they go on to the newer names
+/// (`2.0.3-nightly.*` is newer than them by the old order too).
 pub fn newer(a: &str, b: &str) -> bool {
     let nums = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     let parse = |v: &str| {
@@ -249,7 +290,7 @@ pub fn newer(a: &str, b: &str) -> bool {
     match cmp(&a.0, &b.0) {
         Ordering::Equal => match (a.1, b.1) {
             (Some(x), Some(y)) => cmp(&x, &y).is_gt(),
-            (Some(_), None) => true,
+            (None, Some(_)) => true,
             _ => false,
         },
         o => o.is_gt(),
@@ -367,6 +408,8 @@ impl Updater {
     }
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
+        #[cfg(target_os = "linux")]
+        appimage::clean_abandoned_parts(&self.dir);
         let http = client()?;
         // Nightlies are prereleases, which the latest release never is: they're in the list.
         let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| if nightly { format!("{ALL_RELEASES}?per_page=30") } else { LATEST.to_owned() });
@@ -386,36 +429,31 @@ impl Updater {
         // for every architecture it may run on): the link is to the release's page.
         if flatpak() {
             log::info!("update: {version} is out");
-            return Ok(State::Available { url: format!("{RELEASES}/tag/{tag}"), version });
+            return Ok(State::Available { url: release_page(tag), version, appimage_missing: false });
         }
         let portable = portable_dir().is_some();
         let want = asset_name(&version);
-        // A release published before its installer was built: nothing to install
-        // yet, so this isn't an error. The next check picks it up.
-        let Some(asset) = release["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == want.as_str())) else {
-            log::info!("update: release {tag} has no {want} yet");
-            return Ok(State::UpToDate);
+        let is_image = appimage() && !pacman();
+        let notify_only = deb() || pacman() || is_image;
+        let supported_image = is_image && cfg!(target_arch = "x86_64");
+        let (asset, url) = match release_asset(&release, tag, &version, &want, supported_image, notify_only)? {
+            ReleaseAsset::Notice(state) => return Ok(state),
+            ReleaseAsset::Download { asset, url } => (asset, url),
         };
-        let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
-        // A copy a package manager owns (the .deb or the Arch package): apt or pacman
-        // own the files, so it doesn't download anything, it only points you at the new
-        // package to install over it.
-        if packaged() {
-            log::info!("update: {version} is out");
-            return Ok(State::Available { version, url: url.to_owned() });
-        }
         let sum = asset_sha256(asset)
             .ok_or_else(|| anyhow::anyhow!("release {tag} gives no supported SHA-256 for {want}"))?;
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
-        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
+        let cached_size = std::fs::metadata(&path).ok().map(|m| m.len());
+        if cached_size != Some(size) || size == 0 {
             log::info!("update: downloading {version} ({size} bytes)");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
             let mut resp = http.get(url).send().await?.error_for_status()?;
             // Stream to a file beside, then rename, so a half-written file is never taken as ready.
             let part = path.with_extension("part");
-            let mut file = std::io::BufWriter::new(std::fs::File::create(&part)?);
+            let file = std::fs::File::create(&part)?;
+            let mut file = std::io::BufWriter::new(file);
             let (mut got, mut shown) = (0u64, 0u8);
             while let Some(chunk) = resp.chunk().await? {
                 std::io::Write::write_all(&mut file, &chunk)?;
@@ -445,7 +483,7 @@ impl Updater {
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p != path {
+                if p != path && !e.file_name().to_string_lossy().starts_with(".appimage-part-") {
                     let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
                 }
             }
@@ -691,58 +729,63 @@ fn detached_cmd() -> std::process::Command {
     cmd
 }
 
-/// Start `exe` with `args` once this process has exited: eframe's event loop and GPU
-/// state cannot be reset in this process, so the renderer retry starts fresh. Returns
-/// `true` once the launch is on its way (a spawn failure is logged by `run_detached`).
-pub fn start_after_exit_with_args(exe: &Path, args: &[&str]) -> bool {
-    #[cfg(target_os = "macos")]
-    if let Some(app) = bundle_of(exe) {
-        // Through Launch Services; `-n` starts a new copy while this one is still up.
-        let q = |s: &str| s.replace('\'', r"'\''");
-        let mut script = format!("sleep 2; open -n '{}' --args", q(&app.display().to_string()));
-        for a in args {
-            script.push_str(&format!(" '{}'", q(a)));
-        }
-        run_detached(&script);
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        let q = |s: &str| s.replace('\'', r"'\''");
-        let mut script = format!("sleep 2; exec '{}'", q(&exe.display().to_string()));
-        for a in args {
-            script.push_str(&format!(" '{}'", q(a)));
-        }
-        run_detached(&script);
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // Give the old process time to release the single-instance pipe.
-        // `start` needs the window-title argument before a quoted path.
-        let mut script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
-        for a in args {
-            script.push_str(&format!(" \"{}\"", a.replace('"', "\"\"")));
-        }
-        run_detached(&script);
-        true
-    }
+/// Relaunch the actual target after eframe has released its storage and event loop.
+pub fn relaunch(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let exe = appimage::retry_target(&exe, appimage(), std::env::var_os("APPIMAGE").map(PathBuf::from), std::env::var_os("APPDIR").map(PathBuf::from))?;
+    launch(&exe, args)?;
+    Ok(())
 }
 
-fn run_detached(script: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if let Err(e) = detached_cmd().arg("/C").raw_arg(script).spawn() {
-            log::warn!("update: couldn't run the update: {e}");
-        }
-    }
+fn launch(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // exec closes the single-instance listener and lock before the new main runs.
+        Err(command.exec())
+    }
+    #[cfg(windows)]
+    {
+        command.arg(format!("--wait-for-restart-parent={}", std::process::id())).spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub fn wait_for_restart_parent() {
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, INFINITE}};
+    let pid = std::env::args_os().skip(1).rev().find_map(|arg| arg.to_str()?.strip_prefix("--wait-for-restart-parent=")?.parse::<u32>().ok());
+    if let Some(pid) = pid.filter(|&pid| pid != std::process::id()) {
+        // A parent that has already exited has also released its named pipe.
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(handle, INFINITE);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn run_detached(script: &str) -> bool {
+    #[cfg(windows)]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        detached_cmd().arg("/C").raw_arg(script).spawn()
+    };
+    #[cfg(unix)]
+    let child = {
+        use std::os::unix::process::CommandExt;
         // Its own process group, so it isn't taken down with this one.
-        if let Err(e) = std::process::Command::new("sh").arg("-c").arg(script).process_group(0).spawn() {
+        std::process::Command::new("sh").arg("-c").arg(script).process_group(0).spawn()
+    };
+    match child {
+        Ok(_) => true,
+        Err(e) => {
             log::warn!("update: couldn't run the update: {e}");
+            false
         }
     }
 }
@@ -754,8 +797,12 @@ pub(crate) fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
 }
 
 fn file_sha256(path: &Path) -> std::io::Result<String> {
+    reader_sha256(&mut std::fs::File::open(path)?)
+}
+
+fn reader_sha256(input: &mut impl std::io::Read) -> std::io::Result<String> {
     let mut hash = Sha256::new();
-    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    std::io::copy(input, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -766,6 +813,74 @@ fn client() -> anyhow::Result<reqwest::Client> {
 #[cfg(test)]
 mod tests {
     use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package};
+
+    #[test]
+    fn appimage_release_without_asset_notifies_both_modes_and_recovers() {
+        use super::{RELEASES, ReleaseAsset, State, release_asset};
+        use serde_json::json;
+
+        let tag = "v3.0.0";
+        let version = "3.0.0";
+        let asset = "bitchord-3.0.0-linux-x86_64.AppImage";
+        let missing = json!({"assets": [{"name": "other-package"}]});
+        let url = format!("{RELEASES}/download/{tag}/{asset}");
+        let uploaded = json!({"assets": [{"name": asset, "browser_download_url": url}]});
+        for notify_only in [false, true] {
+            let ReleaseAsset::Notice(state) =
+                release_asset(&missing, tag, version, asset, true, notify_only).unwrap()
+            else { panic!("expected a notice") };
+            assert_eq!(state, State::Available {
+                version: version.into(), url: format!("{RELEASES}/tag/{tag}"), appimage_missing: true,
+            });
+            match release_asset(&uploaded, tag, version, asset, true, notify_only).unwrap() {
+                ReleaseAsset::Notice(State::Available { url: link, appimage_missing: false, .. }) => assert_eq!(link, url),
+                _ => panic!("expected the newly uploaded asset"),
+            }
+        }
+    }
+
+    #[test]
+    fn absent_assets_keep_the_existing_behavior_for_other_packages_and_architectures() {
+        use super::{ReleaseAsset, State, release_asset};
+        let release = serde_json::json!({"assets": []});
+        for asset in ["bitchord-setup-3.0.0.exe", "bitchord_3.0.0_amd64.deb", "bitchord-3.0.0-linux-aarch64.AppImage"] {
+            for notify_only in [false, true] {
+                assert!(matches!(
+                    release_asset(&release, "v3.0.0", "3.0.0", asset, false, notify_only).unwrap(),
+                    ReleaseAsset::Notice(State::UpToDate)
+                ));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_launcher_forwards_arguments_and_reports_spawn_failure() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::Path;
+
+        let original = [OsString::from("--show"), OsString::from("bitchord://jam/a'b $c"), OsString::from_vec(vec![0xff])];
+        let args = crate::renderer::retry_args(original.into_iter());
+        const CHILD: &str = "BITCHORD_TEST_EXEC_ARGS";
+        if std::env::var_os(CHILD).is_some() {
+            let mut printf_args = vec![OsString::from("%s\\0")];
+            printf_args.extend(args);
+            panic!("exec failed: {:?}", super::launch(Path::new("/usr/bin/printf"), &printf_args));
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::retry_launcher_forwards_arguments_and_reports_spawn_failure", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success());
+        let mut expected = b"--show\0bitchord://jam/a'b $c\0\xff\0".to_vec();
+        expected.extend_from_slice(crate::renderer::RETRY_FLAG.as_bytes());
+        expected.push(0);
+        assert!(output.stdout.ends_with(&expected));
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-target");
+        assert_eq!(super::launch(&missing, &args).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_download_is_checked_against_the_assets_hash() {
@@ -809,21 +924,30 @@ mod tests {
 
     #[test]
     fn nightly_order() {
-        // A nightly is newer than its base release, and older than the next one.
-        assert!(newer("v2.0.2-nightly.20261114", "v2.0.2"));
-        assert!(!newer("v2.0.2", "v2.0.2-nightly.20261114"));
-        assert!(newer("v2.0.3", "v2.0.2-nightly.20261114"));
-        assert!(!newer("v2.0.2-nightly.20261114", "v2.0.2-nightly.20261115"));
-        assert!(newer("v2.0.2-nightly.20261115", "v2.0.2-nightly.20261114"));
+        // Before the version it leads up to, after the one before.
+        assert!(newer("v2.0.3-nightly.20261203", "v2.0.2"));
+        assert!(!newer("v2.0.2", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3", "v2.0.3-nightly.20261203"));
+        assert!(!newer("v2.0.3-nightly.20261203", "v2.0.3"));
+        // By build, then a second build the same day.
+        assert!(newer("v2.0.3-nightly.20261204", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3-nightly.20261203.2", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3-nightly.20261204", "v2.0.3-nightly.20261203.2"));
+        // The old naming (after 2.0.2) counts as before 2.0.2 now, and before any newly named one.
+        assert!(newer("v2.0.3-nightly.20261203", "v2.0.2-nightly.20261203"));
+        assert!(newer("v2.0.2", "v2.0.2-nightly.20261203"));
+        // A higher version's nightly is newer, whatever the dates.
+        assert!(newer("v2.1.0-nightly.20261201", "v2.0.3-nightly.20261230"));
+        assert!(newer("v2.1.0-nightly.20261201", "v2.0.3"));
     }
 
     #[test]
     fn package_names() {
         assert_eq!(deb_version("2.0.2"), "2.0.2");
-        assert_eq!(deb_version("2.0.2-nightly.20261114"), "2.0.2+nightly.20261114");
+        assert_eq!(deb_version("2.0.3-nightly.20261203"), "2.0.3+nightly.20261203");
         assert_eq!(pacman_package("2.0.2", "x86_64"), "bitchord-2.0.2-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("2.0.2-nightly.20261114", "x86_64"), "bitchord-2.0.2.nightly.20261114-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("2.0.2-nightly.20261114.2", "x86_64"), "bitchord-2.0.2.nightly.20261114.2-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("2.0.3-nightly.20261203", "x86_64"), "bitchord-2.0.3.nightly.20261203-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("2.0.3-nightly.20261203.2", "x86_64"), "bitchord-2.0.3.nightly.20261203.2-1-x86_64.pkg.tar.zst");
     }
 
     #[test]
@@ -831,19 +955,19 @@ mod tests {
         use super::{Updater, is_nightly};
         use serde_json::json;
         let r = |tag: &str, pre: bool| json!({ "tag_name": tag, "prerelease": pre, "draft": false });
-        let list = json!([r("test-wayland-tray-1", true), r("v2.0.2-nightly.20261114", true), r("v2.0.2", false), r("v2.0.1", false)]);
+        let list = json!([r("test-wayland-tray-1", true), r("v2.0.3-nightly.20261203", true), r("v2.0.2", false), r("v2.0.1", false)]);
         let tag = |nightly| Updater::pick_release(list.clone(), nightly).unwrap()["tag_name"].as_str().unwrap().to_owned();
         assert_eq!(tag(false), "v2.0.2");
-        assert_eq!(tag(true), "v2.0.2-nightly.20261114");
+        assert_eq!(tag(true), "v2.0.3-nightly.20261203");
         // A stable release after the nightly wins on the nightly channel too.
-        let list = json!([r("v2.0.3", false), r("v2.0.2-nightly.20261114", true)]);
+        let list = json!([r("v2.0.3", false), r("v2.0.3-nightly.20261203", true)]);
         assert_eq!(Updater::pick_release(list, true).unwrap()["tag_name"], "v2.0.3");
         // Back on stable from a nightly: the stable release, though older.
-        assert!(Updater::wanted("v2.0.2", "2.0.2-nightly.20261114", false));
-        assert!(!Updater::wanted("v2.0.2", "2.0.2-nightly.20261114", true));
+        assert!(Updater::wanted("v2.0.2", "2.0.3-nightly.20261203", false));
+        assert!(!Updater::wanted("v2.0.2", "2.0.3-nightly.20261203", true));
         assert!(!Updater::wanted("v2.0.2", "2.0.2", false));
-        assert!(Updater::wanted("v2.0.2-nightly.20261115", "2.0.2-nightly.20261114", true));
-        assert!(is_nightly("2.0.2-nightly.20261114"));
+        assert!(Updater::wanted("v2.0.3-nightly.20261204", "2.0.3-nightly.20261203", true));
+        assert!(is_nightly("2.0.3-nightly.20261203"));
         assert!(!is_nightly("2.0.2"));
     }
 }

@@ -656,11 +656,14 @@ pub fn set_view(ns_view: *mut std::ffi::c_void) {
 mod mac {
     use std::sync::atomic::{AtomicPtr, Ordering};
 
-    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, Message};
+    use objc2::runtime::{AnyClass, NSObjectProtocol};
     use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility};
-    use objc2_foundation::{NSPoint, NSString, NSUserDefaults};
+    use objc2_foundation::{NSClassFromString, NSPoint, NSProcessInfo, NSString, NSUserDefaults};
 
     static VIEW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static WARN_ONCE: std::sync::Once = std::sync::Once::new();
 
     pub fn init(ns_view: *mut std::ffi::c_void) {
         VIEW.store(ns_view, Ordering::Relaxed);
@@ -703,11 +706,10 @@ mod mac {
             window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         }
         let Some(close) = window.standardWindowButton(NSWindowButton::CloseButton) else { return false };
-        // The buttons' bar and what holds it, moved as one: the buttons' highlight while
-        // the pointer is over them moves with them. Moving the buttons inside it left
-        // that where it was (winit#4466).
+        // The lights' widget, the buttons' bar, what holds the bar, and what holds that.
         // SAFETY: AppKit's own views, kept alive by the window for as long as this runs.
-        let Some(holder) = (unsafe { close.superview() }).and_then(|bar| unsafe { bar.superview() }) else { return false };
+        let Some(bar) = (unsafe { close.superview() }) else { return false };
+        let Some(holder) = (unsafe { bar.superview() }) else { return false };
         let Some(frame_view) = (unsafe { holder.superview() }) else { return false };
         // In the window's own coordinates: from its bottom left, up.
         let at = close.convertRect_toView(close.bounds(), None);
@@ -717,10 +719,87 @@ mod mac {
         if dx.abs() < 0.5 && down.abs() < 0.5 {
             return false;
         }
+        if macos_major() >= 26 {
+            // Tahoe's lights are SwiftUI-hosted views that draw their own highlight, so
+            // each widget moves on its own, within the bar (see `move_lights`): what the
+            // older move displaced here was the whole chrome, the strip included, which
+            // ended up inside the window — the window's top edge showing above it as a
+            // dark gap, and the strip's own top edge reading as the bright hairline
+            // through the app's top row (#383).
+            return move_lights(&holder, dx, down);
+        }
+        // The buttons' bar and what holds it, moved as one: the buttons' highlight while
+        // the pointer is over them moves with them. Moving the buttons inside it left
+        // that where it was (winit#4466).
         let o = holder.frame().origin;
         let dy = if frame_view.isFlipped() { down } else { -down };
         holder.setFrameOrigin(NSPoint::new(o.x + dx, o.y + dy));
         true
+    }
+
+    /// The macOS major version, e.g. 26 on Tahoe.
+    fn macos_major() -> isize {
+        NSProcessInfo::processInfo().operatingSystemVersion().majorVersion
+    }
+
+    /// Move the traffic lights themselves: the close, minimize and zoom widget views,
+    /// each by (`dx`, `down`) — `down` towards the window's bottom — inside the bar
+    /// that holds them. The bar and the container above it stay at the window's top
+    /// edge, where macOS laid them out: moving the whole chrome displaced the strip
+    /// into the window, leaving the window's top edge showing, and the strip's own
+    /// top read as the bright hairline there (#383). All three move or none do: with
+    /// one missing they'd never line up, so the others would move again on every sync.
+    /// Whether they moved.
+    fn move_lights(holder: &NSView, dx: f64, down: f64) -> bool {
+        let names = ["_NSThemeCloseWidget", "_NSThemeWidget", "_NSThemeZoomWidget"];
+        let classes: Vec<&AnyClass> = names.iter().filter_map(|name| NSClassFromString(&NSString::from_str(name))).collect();
+        let mut widgets = Vec::new();
+        let lights = match classes[..] {
+            [close, mini, zoom] => {
+                find_lights(holder, &classes, &mut widgets);
+                let pick = |f: &dyn Fn(&NSView) -> bool| widgets.iter().find(|w| f(w));
+                // Minimize's class may be the other two's superclass: it's the one that's neither.
+                [
+                    pick(&|w| w.isKindOfClass(close)),
+                    pick(&|w| w.isKindOfClass(mini) && !w.isKindOfClass(close) && !w.isKindOfClass(zoom)),
+                    pick(&|w| w.isKindOfClass(zoom)),
+                ]
+            }
+            _ => [None; 3],
+        };
+        let [Some(close), Some(mini), Some(zoom)] = lights else {
+            // Once: a macOS that renamed these classes must not spam the log on every sync while mispositioned.
+            WARN_ONCE.call_once(|| log::warn!("title bar: the traffic lights weren't all found, so they stay where macOS put them"));
+            return false;
+        };
+        for light in [close, mini, zoom] {
+            move_light(light, dx, down);
+        }
+        true
+    }
+
+    /// The traffic lights' widgets at or below `view`, the outermost match only: a view
+    /// inside a widget that matches too (one of its own hosted views) would move twice.
+    fn find_lights(view: &NSView, classes: &[&AnyClass], out: &mut Vec<Retained<NSView>>) {
+        if classes.iter().any(|class| view.isKindOfClass(class)) {
+            out.push(view.retain());
+            return;
+        }
+        for sub in view.subviews().iter() {
+            find_lights(&sub, classes, out);
+        }
+    }
+
+    fn move_light(view: &NSView, dx: f64, down: f64) {
+        // SAFETY: AppKit's own views, kept alive by the window for as long as this runs.
+        let Some(bar) = (unsafe { view.superview() }) else { return };
+        let f = view.frame();
+        // Down counts from the top, but the frame's y runs whichever way the bar's own
+        // coordinates do.
+        let h = bar.frame().size.height;
+        let top = if bar.isFlipped() { f.origin.y } else { h - f.origin.y - f.size.height } + down;
+        let y = if bar.isFlipped() { top } else { h - f.size.height - top };
+        view.setFrameOrigin(NSPoint::new(f.origin.x + dx, y));
     }
 
     /// Change the window's style, the app's area kept the size it was: the strip coming
@@ -770,8 +849,8 @@ mod frame {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongW, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
-        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_STYLECHANGING, WM_SYSCHAR, WS_CAPTION,
+        GWL_STYLE, GetWindowLongW, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS,
+        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION,
     };
 
     /// See `super::drop_caption`.
@@ -801,7 +880,7 @@ mod frame {
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
         // SAFETY: called by Windows with the window's own message; for WM_NCCALCSIZE with
         // wparam set, lparam points at an NCCALCSIZE_PARAMS; for WM_STYLECHANGING, at a
-        // STYLESTRUCT.
+        // STYLESTRUCT; for WM_WINDOWPOSCHANGING, at a WINDOWPOS.
         unsafe {
             // A character with no key press for winit to pair it with (an IME commit
             // sends these) is left to Windows' default handling, which answers with the
@@ -819,6 +898,14 @@ mod frame {
                 if msg == WM_GETMINMAXINFO {
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                     to_work_area(hwnd, &mut *(lparam.0 as *mut MINMAXINFO));
+                    return result;
+                }
+                if msg == WM_WINDOWPOSCHANGING {
+                    let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                    if IsZoomed(hwnd).as_bool() && !pos.flags.contains(SWP_NOSIZE) {
+                        keep_to_work_area(hwnd, pos);
+                    }
                     return result;
                 }
                 // Activation still goes to winit, which tracks focus by it; lparam -1 asks
@@ -876,6 +963,38 @@ mod frame {
         mm.ptMaxSize = POINT { x: w.right - w.left, y: w.bottom - w.top };
     }
 
+    /// Windows takes the maximized size above as the main monitor's, and when it covers
+    /// that monitor in both directions it adds the difference between the two monitors.
+    /// On a monitor at least the main one's size, with a taskbar, no size given there
+    /// comes out as its work area: the window grew past it, over the taskbar and onto
+    /// the next monitor, all of it frame that nothing paints (#257). So a maximized
+    /// window bigger than its work area is put back to it as it's set.
+    fn keep_to_work_area(hwnd: HWND, pos: &mut WINDOWPOS) {
+        let r = RECT { left: pos.x, top: pos.y, right: pos.x + pos.cx, bottom: pos.y + pos.cy };
+        // SAFETY: the app's own window; `r` is ours. A resize alone stays on the window's
+        // monitor; a move goes where winit keeps a maximized window's area.
+        let monitor = unsafe { if pos.flags.contains(SWP_NOMOVE) { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } else { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) } };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` is ours and sized.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            fit(pos, info.rcWork);
+        }
+    }
+
+    /// Keeps `pos` to the work area `w` when it's bigger: at it, or a resize alone to
+    /// its size, where the window is.
+    fn fit(pos: &mut WINDOWPOS, w: RECT) {
+        let (cx, cy) = (w.right - w.left, w.bottom - w.top);
+        if pos.cx <= cx && pos.cy <= cy {
+            return;
+        }
+        if pos.flags.contains(SWP_NOMOVE) {
+            (pos.cx, pos.cy) = (pos.cx.min(cx), pos.cy.min(cy));
+        } else {
+            (pos.x, pos.y, pos.cx, pos.cy) = (w.left, w.top, cx, cy);
+        }
+    }
+
     /// The reserved row is outside egui's clear. Black lets DWM show the material there.
     /// This fork has no backdrop material, so there is nothing to put in that row: the
     /// call stays as the no-op placeholder for the day one arrives, the way upstream
@@ -892,6 +1011,45 @@ mod frame {
         }
         let m = info.rcMonitor;
         r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOZORDER, WINDOWPOS};
+
+        use super::fit;
+
+        /// #257's monitors: a 1920x1080 main one, and a 2560x1440 one above it whose
+        /// taskbar takes 48 pixels.
+        const WORK: RECT = RECT { left: 0, top: -1440, right: 2560, bottom: -48 };
+
+        /// Windows grows the work area's size by the difference between the two monitors:
+        /// 3200x1752 from the top left of the upper one.
+        #[test]
+        fn maximized_on_a_bigger_monitor_stays_on_its_work_area() {
+            let mut pos = WINDOWPOS { x: 0, y: -1440, cx: 3200, cy: 1752, flags: SWP_NOZORDER, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, -1440, 2560, 1392));
+            assert_eq!(pos.flags, SWP_NOZORDER);
+        }
+
+        /// A resize alone doesn't move the window, to that monitor or any other.
+        #[test]
+        fn a_resize_alone_stays_where_it_is() {
+            let mut pos = WINDOWPOS { x: 0, y: 0, cx: 4000, cy: 1000, flags: SWP_NOZORDER | SWP_NOMOVE, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, 0, 2560, 1000));
+            assert_eq!(pos.flags, SWP_NOZORDER | SWP_NOMOVE);
+        }
+
+        /// Already within the work area (a smaller or the same monitor): as it was.
+        #[test]
+        fn within_the_work_area_is_left_alone() {
+            let mut pos = WINDOWPOS { x: 0, y: -1440, cx: 2560, cy: 1392, flags: SWP_NOZORDER, ..Default::default() };
+            fit(&mut pos, WORK);
+            assert_eq!((pos.x, pos.y, pos.cx, pos.cy), (0, -1440, 2560, 1392));
+        }
     }
 }
 

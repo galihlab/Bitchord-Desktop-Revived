@@ -22,12 +22,49 @@ const SHOW_ASSERTS: u8 = 8;
 /// The Discord sign-in window's outcome, handed over from its thread.
 static LINK_RESULT: std::sync::Mutex<Option<Result<(String, Option<crate::discord_link::User>), String>>> = std::sync::Mutex::new(None);
 
+fn new_update_notice(
+    state: crate::update::State,
+    announced: &mut std::collections::HashSet<String>,
+    last_available: &mut Option<String>,
+) -> Option<String> {
+    use crate::update::State;
+    let (version, key, persist) = match state {
+        State::Ready { version, .. } => (version.clone(), format!("ready:{version}"), false),
+        State::Available { version, appimage_missing, .. } => {
+            let key = if appimage_missing { format!("appimage-missing:{version}") } else { version.clone() };
+            (version, key, true)
+        }
+        _ => return None,
+    };
+    if !announced.insert(key.clone()) { return None }
+    if persist { *last_available = Some(key); }
+    Some(version)
+}
+
+#[cfg(test)]
+mod update_notice_tests {
+    #[test]
+    fn notices_follow_the_release_and_asset_availability() {
+        let mut last = Some("1".to_owned());
+        let mut seen = last.clone().into_iter().collect();
+        let mut notice = |version: &str, missing| super::new_update_notice(
+            crate::update::State::Available { version: version.into(), appimage_missing: missing, url: String::new() },
+            &mut seen, &mut last,
+        ).is_some();
+        assert!(!notice("1", false));
+        assert!(notice("2", true));
+        assert!(!notice("2", true));
+        assert!(notice("2", false));
+        assert!(notice("3", true));
+        assert!(!notice("2", true));
+        assert!(!notice("2", false));
+        assert_eq!(last.as_deref(), Some("appimage-missing:3"));
+    }
+}
+
 impl App {
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
-        if !enabled {
-            self.discord_artwork.allow_publish(false);
-        }
         if enabled {
             // A linked account publishes presence through the account's own gateway;
             // without one, the plain IPC client (the app id's card) does it.
@@ -193,7 +230,6 @@ impl App {
             if settle.is_zero()
                 || wanted.hide_details != applied.hide_details
                 || wanted.when_paused != applied.when_paused
-                || (applied.artwork.host && !wanted.artwork.host)
             {
                 applied.clone_from(wanted);
             } else {
@@ -202,7 +238,6 @@ impl App {
         }
         let prefs = self.discord_applied.as_ref().expect("settings were applied above");
         let presence = self.discord_presence().filter(|p| !p.paused || prefs.when_paused);
-        self.discord_artwork.allow_publish(presence.is_some() && !prefs.hide_details && prefs.art && prefs.artwork.host);
         let want = presence.map(|p| {
             let artwork = self.discord_artwork.pictures(&self.backend, &p, prefs, self.playing_track(), false);
             crate::discord::Card::new(&p, prefs, artwork)
@@ -379,18 +414,8 @@ impl App {
             let next = self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0);
             ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.5) + 0.1));
         }
-        match u.state() {
-            State::Ready { version, .. } if !self.update_announced => {
-                self.update_announced = true;
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            // A packaged copy (.deb, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
-            State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
-                self.update_announced = true;
-                self.update_seen = Some(version.clone());
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            _ => {}
+        if let Some(version) = new_update_notice(u.state(), &mut self.update_announced, &mut self.update_seen) {
+            self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
         }
     }
 
@@ -412,6 +437,9 @@ impl App {
 
     /// Close the app so the downloaded update installs, then relaunch it.
     pub(super) fn restart_to_update(&mut self, ctx: &egui::Context) {
+        if !self.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { .. })) {
+            return;
+        }
         self.restart_for_update = true;
         self.quit(ctx);
     }
@@ -549,6 +577,219 @@ impl App {
                     break;
                 }
             }
+        }
+    }
+
+    /// Mirror player state into the macOS menu bar and run any menu commands clicked.
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_macos_menu(&mut self, ctx: &egui::Context) {
+        use super::macos_menu::{self, Cmd, State};
+
+        let liked = self.current().is_some_and(|t| self.liked.contains(&t.id));
+        macos_menu::sync(State {
+            logged_in: self.logged_in,
+            account_name: self.account_name.clone(),
+            has_track: self.current().is_some(),
+            playing: self.playing(),
+            liked,
+            shuffle: self.queue.shuffled(),
+            repeat: self.queue.repeat,
+            muted: self.audio.volume() <= 0.0,
+            queue_shown: self.queue_shown(),
+            lyrics_shown: self.np_open && self.np_tab == super::NpTab::Lyrics,
+            mini: self.mini.target(),
+            fullscreen_player: self.fullscreen,
+        });
+
+        let cmds = macos_menu::take();
+        let any_cmd = !cmds.is_empty();
+        for cmd in cmds {
+            let nav_page = |app: &mut Self, page: super::Page| {
+                if app.fullscreen {
+                    app.set_fullscreen(ctx, false);
+                }
+                if app.mini.target() {
+                    app.actions.push(super::Action::Mini(false));
+                }
+                app.np_open = false;
+                app.go(page);
+            };
+            let nav_settings = |app: &mut Self, tab: super::pages::SettingsTab| {
+                nav_page(app, super::Page::Settings);
+                app.settings_search.clear();
+                app.settings_tab = tab;
+            };
+            match cmd {
+                Cmd::Settings => {
+                    nav_page(self, super::Page::Settings);
+                    self.settings_search.clear();
+                }
+                Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
+                Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
+                Cmd::SettingsDiscord => nav_settings(self, super::pages::SettingsTab::Discord),
+                Cmd::SettingsPlayback => nav_settings(self, super::pages::SettingsTab::Playback),
+                Cmd::SettingsEqualizer => {
+                    nav_settings(self, super::pages::SettingsTab::Playback);
+                    self.settings_search = "Equalizer".to_owned();
+                }
+                Cmd::SettingsSources => nav_settings(self, super::pages::SettingsTab::Sources),
+                Cmd::SettingsLyrics => nav_settings(self, super::pages::SettingsTab::Lyrics),
+                Cmd::SettingsAppearance => nav_settings(self, super::pages::SettingsTab::Appearance),
+                Cmd::SettingsGeneral => nav_settings(self, super::pages::SettingsTab::General),
+                Cmd::SettingsShortcuts => nav_settings(self, super::pages::SettingsTab::Shortcuts),
+                Cmd::CheckUpdates => {
+                    nav_settings(self, super::pages::SettingsTab::General);
+                    self.settings_search = "Updates".to_owned();
+                }
+                Cmd::OpenGitHub => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived")),
+                Cmd::ReportIssue => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived/issues")),
+                Cmd::Quit => {
+                    self.quit(ctx);
+                    break;
+                }
+                Cmd::NewPlaylist => self.actions.push(super::Action::NewPlaylist(Vec::new())),
+                Cmd::CommandPalette => super::palette::open(self),
+                Cmd::ImportFiles => self.pick_local(ctx),
+                Cmd::ImportFolder => self.pick_local_folder(ctx),
+                Cmd::UploadMusic => self.pick_uploads(ctx),
+                Cmd::Transfer => nav_page(self, super::Page::Transfer),
+                Cmd::ShowDownloads => crate::downloads::open_folder(),
+                Cmd::Recognize => super::recognize::toggle(self),
+                Cmd::ListenTogether => nav_page(self, super::Page::Jam),
+                Cmd::Search => {
+                    if self.fullscreen {
+                        self.set_fullscreen(ctx, false);
+                    }
+                    if self.mini.target() {
+                        self.actions.push(super::Action::Mini(false));
+                    }
+                    self.np_open = false;
+                    if !matches!(self.page, super::Page::Search(_)) {
+                        let q = self.search_text.trim().to_owned();
+                        self.go(super::Page::Search(q));
+                    }
+                    self.search_refocus = true;
+                }
+                Cmd::Home => nav_page(self, super::Page::Home),
+                Cmd::Explore => nav_page(self, super::Page::New),
+                Cmd::LibPlaylists => nav_page(self, super::Page::Library(super::LibTab::Playlists)),
+                Cmd::LibLiked => nav_page(self, super::Page::Library(super::LibTab::Songs)),
+                Cmd::LibSaved => nav_page(self, super::Page::Library(super::LibTab::Saved)),
+                Cmd::LibAlbums => nav_page(self, super::Page::Library(super::LibTab::Albums)),
+                Cmd::LibArtists => nav_page(self, super::Page::Library(super::LibTab::Artists)),
+                Cmd::LibHistory => nav_page(self, super::Page::Library(super::LibTab::History)),
+                Cmd::LibUploads => nav_page(self, super::Page::Library(super::LibTab::Uploads)),
+                Cmd::Downloads => nav_page(self, super::Page::Downloads),
+                Cmd::Back => {
+                    if !self.mini.busy() {
+                        self.nav_back(ctx);
+                    }
+                }
+                Cmd::Forward => {
+                    if !self.mini.busy() {
+                        self.nav_forward();
+                    }
+                }
+                Cmd::NowPlaying => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.np_open = !self.np_open;
+                        if self.fullscreen && !self.np_open {
+                            self.set_fullscreen(ctx, false);
+                        }
+                    }
+                }
+                Cmd::Lyrics => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.toggle_lyrics();
+                    }
+                }
+                Cmd::Queue => {
+                    if !self.mini.busy() {
+                        self.toggle_queue();
+                    }
+                }
+                Cmd::FullScreenPlayer => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.toggle_fullscreen(ctx);
+                    }
+                }
+                Cmd::MiniPlayer => self.actions.push(super::Action::Mini(!self.mini.target())),
+                Cmd::PlayPause => self.toggle(),
+                Cmd::Next => self.next(),
+                Cmd::Prev => self.prev(),
+                Cmd::SeekForward => {
+                    if self.current().is_some() {
+                        let at = self.audio.status.position().as_secs_f32() + 5.0;
+                        self.seek_to(Duration::from_secs_f32(at.max(0.0)));
+                    }
+                }
+                Cmd::SeekBackward => {
+                    if self.current().is_some() {
+                        let at = self.audio.status.position().as_secs_f32() - 5.0;
+                        self.seek_to(Duration::from_secs_f32(at.max(0.0)));
+                    }
+                }
+                Cmd::Like => {
+                    if let Some(t) = self.current().cloned() {
+                        let like = !self.liked.contains(&t.id);
+                        self.actions.push(super::Action::Like(t, like));
+                    }
+                }
+                Cmd::AddToPlaylist => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::AddToPlaylist(vec![t]));
+                    }
+                }
+                Cmd::SongRadio => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Radio(t));
+                    }
+                }
+                Cmd::DownloadSong => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Download(t));
+                    }
+                }
+                Cmd::ShareSong => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Share(crate::model::Target::Song(t)));
+                    }
+                }
+                Cmd::ShuffleOn => {
+                    if !self.queue.shuffled() {
+                        self.shuffle_toggle();
+                    }
+                }
+                Cmd::ShuffleOff => {
+                    if self.queue.shuffled() {
+                        self.shuffle_toggle();
+                    }
+                }
+                Cmd::RepeatOff => self.queue.repeat = super::Repeat::Off,
+                Cmd::RepeatAll => self.queue.repeat = super::Repeat::All,
+                Cmd::RepeatOne => self.queue.repeat = super::Repeat::One,
+                Cmd::ClearQueue => self.actions.push(super::Action::QueueClear),
+                Cmd::VolumeUp => {
+                    let v = (self.audio.volume() + 0.05).clamp(0.0, 1.0);
+                    self.audio.set_volume(v);
+                }
+                Cmd::VolumeDown => {
+                    let v = (self.audio.volume() - 0.05).clamp(0.0, 1.0);
+                    self.audio.set_volume(v);
+                }
+                Cmd::Mute => super::shell::toggle_mute(self, ctx),
+                Cmd::SignInOut => {
+                    if self.logged_in {
+                        self.settle_now();
+                        self.backend.request(crate::backend::Req::Logout);
+                    } else {
+                        self.start_sign_in(ctx);
+                    }
+                }
+            }
+        }
+        if any_cmd {
+            ctx.request_repaint();
         }
     }
 

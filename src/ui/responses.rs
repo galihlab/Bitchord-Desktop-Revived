@@ -101,7 +101,7 @@ impl App {
             m.set_cover(&file);
         }
         while let Ok(r) = self.ch.resp_rx.try_recv() {
-            self.on_resp(r, now);
+            self.on_resp(ctx, r, now);
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
@@ -122,17 +122,24 @@ impl App {
                     }
                 }
                 AudioEvent::Finished { .. } => {}
+                AudioEvent::Seeked { generation, at } if generation == self.generation => {
+                    let playing = self.playing() || self.buffering;
+                    if let Some(m) = &mut self.media {
+                        m.seeked(playing, at);
+                    }
+                }
+                AudioEvent::Seeked { .. } => {}
                 // Crossfade into the next song, or into the song again on Repeat one; the
                 // end of the queue waits for the end. With the sleep timer set to the
                 // song's end, it plays out instead (`Finished`).
-                AudioEvent::Ending { generation } if generation == self.generation
+                AudioEvent::Ending { generation, blend } if generation == self.generation
                     && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd)
                     && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) =>
                 {
                     // Automix: the next song eases in under this one, which keeps the
                     // player until the blend has given the next song the louder half
                     // (see `MixFrom`).
-                    if let Some(from) = self.playing_track().cloned() {
+                    if blend.automix && let Some(from) = self.playing_track().cloned() {
                         let total = self
                             .audio
                             .status
@@ -140,19 +147,19 @@ impl App {
                             .map(|d| d.as_secs_f32())
                             .or_else(|| from.duration.map(|d| d as f32))
                             .unwrap_or(0.0);
-                        let mix = self.audio.status.mix_secs(Some(std::time::Duration::from_secs_f32(total)));
+                        let mix = blend.ms as f32 / 1000.0;
                         if total > 0.0 && mix > 0.5 {
                             self.pending_mix = Some(MixFrom { track: from, total, mix, started: false, released: false });
                         }
                     }
                     let before = self.playing_id().map(str::to_owned);
-                    self.handoff = true;
+                    self.handoff = Some(blend);
                     if self.repeats_one() {
                         self.play_current();
                     } else {
                         self.next();
                     }
-                    self.handoff = false;
+                    self.handoff = None;
                     if self.playing_id().map(str::to_owned) != before {
                         self.mix_from = self.pending_mix.take();
                     } else {
@@ -192,6 +199,22 @@ impl App {
                 // The window from the OS's media controls (KDE's, say; GNOME's use the .desktop file).
                 MediaControlEvent::Raise => self.show_window(ctx),
                 MediaControlEvent::Quit => self.quit(ctx),
+                // As the Shuffle and Repeat buttons do (a jam guest can't shuffle); either
+                // way the widget hears back what the app has now.
+                MediaControlEvent::SetShuffle(on) => {
+                    if on != self.queue.shuffled() {
+                        self.shuffle_toggle();
+                    }
+                    if let Some(m) = &mut self.media {
+                        m.resend_shuffle();
+                    }
+                }
+                MediaControlEvent::SetLoopStatus(status) => {
+                    self.queue.repeat = crate::media::repeat_from_os(status);
+                    if let Some(m) = &mut self.media {
+                        m.resend_repeat();
+                    }
+                }
                 MediaControlEvent::SetVolume(v) => {
                     if let Some(v) = crate::media::volume_from_os(v) {
                         self.audio.set_volume(v);
@@ -305,11 +328,11 @@ impl App {
         self.recent_searches.truncate(8);
     }
 
-    fn on_resp(&mut self, r: Resp, now: f64) {
+    fn on_resp(&mut self, ctx: &egui::Context, r: Resp, now: f64) {
         match r {
             Resp::ForListening(scope, answer) => {
                 if scope == self.listening_scope && scope == self.backend.listening_scope() {
-                    self.on_resp(*answer, now);
+                    self.on_resp(ctx, *answer, now);
                 }
             }
             Resp::Home(page) => self.on_home(page),
@@ -504,7 +527,13 @@ impl App {
                 }
             }
             Resp::Downloads(runs) => self.on_download_runs(runs),
-            Resp::ConfirmDownload { target, title, tracks, count } => self.dialog = Some(Dialog::ConfirmDownload { target, title, tracks, count }),
+            Resp::ConfirmDownload { target, title, tracks, count } => {
+                // Edit playlist's picked picture isn't shown any more.
+                if let Some(Dialog::EditPlaylist { cover: Some(super::NewCover::Picked(uri, _)), .. }) = &self.dialog {
+                    ctx.forget_image(uri);
+                }
+                self.dialog = Some(Dialog::ConfirmDownload { target, title, tracks, count });
+            }
             Resp::Uploaded { done, failed } => {
                 let songs = |n: usize| if n == 1 { "1 song".to_owned() } else { format!("{n} songs") };
                 self.toast(match (done, failed.len()) {
@@ -541,7 +570,22 @@ impl App {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }
-            Resp::Art { key, art } => {
+            // A page's artwork colours, for Settings › Appearance's dynamic background:
+            // kept by the page's id (the `page:` key [`App::page_art_request`] asked
+            // under) along with the cover they came from, so a page whose artwork
+            // changed asks again. A miss isn't asked again this visit. The background
+            // re-syncs after the responses, in the same pass that draws them.
+            Resp::Art { key, url, art } if key.starts_with("page:") => {
+                let id = &key["page:".len()..];
+                // A cover the page replaced meanwhile makes this answer too old: the
+                // latest cover is the one to keep, whether it was asked for or is already
+                // cached (the per-visit retry set doesn't record the latter).
+                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref());
+                if let (Some(art), false) = (art, stale) {
+                    self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
+                }
+            }
+            Resp::Art { key, art, .. } => {
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
@@ -550,6 +594,8 @@ impl App {
                     let art = art.unwrap_or_else(crate::art::idle);
                     self.track_art = Some(art);
                     self.art_key = Some(key);
+                    // The mini player's card rebuilds its blurred cover from what arrived.
+                    self.mini.cover_changed();
                     // An animated cover on screen keeps its own colours.
                     self.show_cover_colours(now);
                 }
@@ -794,7 +840,7 @@ impl App {
                         // with the same channels: only which one is used changed.
                         let channels = self.channels.take().map(|c| crate::backend::Channels { current: page_id, epoch, ..c });
                         let asked = self.channels_asked;
-                        self.on_resp(Resp::LoggedIn(true), now);
+                        self.on_resp(ctx, Resp::LoggedIn(true), now);
                         (self.channels, self.channels_asked) = (channels, asked);
                         self.toast(format!("Switched to {name}"));
                     }
@@ -1153,6 +1199,8 @@ impl App {
             self.community.clear();
             self.live_shows.clear();
             self.videos_for_you.clear();
+            // The drum's spin and its last win are the old scope's, not the new one's.
+            self.hero.reset_gacha();
             self.rebuild_home_rows();
         }
         // An Undo made meanwhile was the last account's: it isn't sent as this one.
